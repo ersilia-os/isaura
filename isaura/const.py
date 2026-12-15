@@ -46,7 +46,10 @@ RUN_COLUMNS_FILE = os.getenv("RUN_COLUMNS_FILE", "model/framework/columns/run_co
 COLLECTION = os.getenv("COLLECTION", "eos3b5e")
 MINIO_ENDPOINT = os.getenv("MINIO_ENDPOINT", "http://127.0.0.1:9000")
 TIMEOUT = os.getenv("TIMEOUT", 3600)
-MINIO_ENDPOINT_CLOUD = os.getenv("MINIO_ENDPOINT_CLOUD") or "http://83.48.73.209:8080"
+MINIO_ENDPOINT_CLOUD = os.getenv("MINIO_ENDPOINT_CLOUD") or "http://100.88.124.45:8080"
+# Provisional: old public IP is dead (server moved); redirect stale .env values to Tailscale.
+if "83.48.73.209" in MINIO_ENDPOINT_CLOUD:
+  MINIO_ENDPOINT_CLOUD = "http://100.88.124.45:8080"
 NNS_ENDPOINT_BASE = os.getenv("NNS_ENDPOINT") or "http://127.0.0.1:8080"
 
 MINIO_LOCAL_AK = os.getenv("MINIO_LOCAL_AK", "minioadmin123")

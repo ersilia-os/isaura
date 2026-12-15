@@ -35,9 +35,11 @@ MINIO_LOCAL_SK=minioadmin1234
 
 If you want read/write access to Ersilia’s cloud buckets, set:
 
+> The cloud store is currently reachable only from Ersilia's Tailscale network.
+
 ```bash
 # Cloud endpoints
-MINIO_ENDPOINT_CLOUD=http://83.48.73.209:8080
+MINIO_ENDPOINT_CLOUD=http://100.88.124.45:8080
 
 # Public bucket access
 MINIO_CLOUD_AK="<access_key>"
@@ -59,7 +61,7 @@ MINIO_PRIV_CLOUD_SK="<secret_key>"
 | Variable               |                    Default | What it does                                                        |
 | ---------------------- | -------------------------: | ------------------------------------------------------------------- |
 | `MINIO_ENDPOINT`       |    `http://127.0.0.1:9000` | S3 endpoint for the local MinIO store.                              |
-| `MINIO_ENDPOINT_CLOUD` | `http://83.48.73.209:8080` | S3 endpoint for the cloud store (used by pull/push and cloud mode). |
+| `MINIO_ENDPOINT_CLOUD` | `http://100.88.124.45:8080` | S3 endpoint for the cloud store (used by pull/push and cloud mode). |
 | `NNS_ENDPOINT`         |    `http://127.0.0.1:8080` | Base URL for the NN/ANN service (index + approximate retrieval).    |
 | `TIMEOUT`              |                     `3600` | Request timeout (seconds) for long-running network calls.           |
 

@@ -104,7 +104,7 @@ def configure_remote_interactive() -> None:
 
     endpoint = click.prompt(
         "Cloud endpoint",
-        default=existing.get("MINIO_ENDPOINT_CLOUD", "http://83.48.73.209:8080"),
+        default=existing.get("MINIO_ENDPOINT_CLOUD", "http://100.88.124.45:8080"),
     )
     pub_ak = click.prompt("Public access key", hide_input=True)
     pub_sk = click.prompt("Public secret key", hide_input=True)
