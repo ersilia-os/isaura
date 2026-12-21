@@ -1,0 +1,360 @@
+# Isaura design decisions
+
+This file records why isaura works the way it does. Every design choice that looked odd during the
+workstream 2 review (December 2026) has one entry: **keep** (and why), **change** (to what) or
+**remove**. It replaces the reasoning the original code never wrote down. When you change one of
+these behaviours, update its entry.
+
+**Status** of each entry: *Decided* (agreed, keep as is), *Proposed* (the review's recommendation,
+waiting for agreement), *Open* (needs a team decision), *Done* (changed, with the commit or release).
+**Behaviour change** says whether users would notice the change.
+
+Line numbers refer to the code at tag `ws1-done`.
+
+---
+
+## 1. Deliberate choices to keep
+
+**K1. Strict output types from `run_columns.csv`.** *Decided.* Float columns are stored as float32,
+integer columns as int32, and a value that cannot be converted makes the write fail instead of
+becoming empty. Reason: a silent blank is indistinguishable from "the model returned nothing".
+
+**K2. Reads return rows in input order, repeats included.** *Decided.* Callers (ersilia, the CLI) join
+results back by position.
+
+**K3. Few, large chunk files per model.** *Decided.* Listing and scanning cost grows with the number of
+files. See C9 for how incremental writes erode this.
+
+**K4. Chunk files are never appended to, only added.** *Decided* (commit ddf2b6e). Rewriting a
+partial chunk to append rows cost more than writing a new one. Consequence: every write session
+ends with its own partial chunk, so a compaction step is needed (S7).
+
+**K5. Per-molecule access tags in project buckets.** *Decided.* `persist` uses them to route each
+molecule to the public or the private bucket.
+
+**K6. The bucket decides access, not the caller.** *Decided* (isaura 2.3.0, commit 8fb331a).
+`IsauraWriter` reads the access level from the bucket's `access.json`; it no longer accepts an
+`access` argument. ersilia still passes `access=` and must be updated (decided December 2026:
+change ersilia, not isaura).
+
+**K7. An exact list of stored molecules besides the Bloom filter.** *Decided.* `index.json` (narrow)
+or `index.sqlite` (wide). The Bloom filter cannot list or delete keys; remove, push merge, count and
+inspect need the exact list.
+
+**K8. Each write session's `index.sqlite` holds only that session's molecules.** *Decided: change* (December 2026): each write adds its molecules to the existing index. By design
+([base.py:573](../isaura/base.py#L573)): readers fall back to a full scan when a key is missing.
+`push` and `inspect` were fixed for it in 2.4.4. Decide whether to keep this or merge the index on
+every write (costs a download per write; saves full scans later). Merging on every write removes the class of bugs behind the 2.4.4 push fix. Measure the cost in workstream 3.
+
+**K9. Bloom filter false-positive rate 1e-14.** *Decided.* A false positive silently skips a write, so
+a very low rate is worth the size (about 27 MB at 1.35 M molecules).
+
+**K10. `IsauraChecker.seen_many` returns `{input: [found, bucket]}`.** *Decided.* ersilia uses the
+bucket element to route reads. Part of the public API.
+
+**K11. `isaura.helpers` stays as a small public facade.** *Proposed.* ersilia imports `logger` from it.
+Give it an explicit `__all__`; internal modules import from the real modules instead (S10).
+
+**K12. MinIO is built from source** (`isaura/configs/minio.Dockerfile`). *Decided* (commit 4613cfa).
+MinIO no longer publishes images or binaries. Tests and CI use the same image.
+
+**K13. Temporary files live outside `/tmp`** (`~/isaura/isaura-temp`). *Decided.* `/tmp` is often
+small or in RAM, and wide pulls spill gigabytes. See R10 for clean-up of leftovers.
+
+**K14. Wide reads wait for in-flight downloads on early exit**
+([stream.py:330](../isaura/stream.py#L330)). *Decided.* Avoids racing the temp-directory removal.
+
+**K15. The local index database is written without journaling** (`journal_mode=OFF`). *Decided.* It is
+a temporary file rebuilt from scratch on failure.
+
+---
+
+## 2. Privacy and data safety (fix first)
+
+**P1. `persist` copies the full list of private molecules into the public bucket.** *Proposed.*
+`_copy` passes the project's whole per-model `access.json` (public and private SMILES) to both the
+public and the private writer, which upload it verbatim
+([base.py:1386](../isaura/base.py#L1386)). `push` then relays it to the cloud. It also overwrites
+instead of merging. ersilia runs `persist` after every write, so ersilia users are affected.
+**Change:** each bucket gets only its own molecules, merged with what is there; or no `access.json` in
+canonical buckets at all (the bucket is the tag). Behaviour change: yes. The cloud
+private bucket is empty (December 2026), so nothing private was persisted and pushed: the remote is
+not affected, only local stores.
+
+**P2. `persist` of a wide model puts private molecules in the public `index.sqlite`.** *Proposed.* The
+public and private writers share one temporary index file (same `tmpdir_sinkw`,
+[base.py:1285](../isaura/base.py#L1285)), so each uploaded index lists both sets. Reproduced locally.
+The inflated public index also makes `push` add private keys to the cloud public Bloom filter.
+**Change:** one index file per writer. Behaviour change: yes (fixes it).
+
+**P3. Missing or unknown access tags fail open to public.** *Proposed.* Any tag other than exactly
+`private` (a typo, `"Private "`, a missing field) routes to public
+([base.py:1724](../isaura/base.py#L1724)); a missing or unreadable bucket `access.json` is read as
+public ([manage.py:243](../isaura/manage.py#L243)); a failed tag upload is ignored. **Change:**
+accept only `public`/`private`, fail on anything else. Behaviour change: yes, for broken metadata.
+
+**P4. `isaura create` on an existing project overwrites its access level.** *Proposed.* Re-running it
+with `--access public` silently turns a private project public
+([cli.py:156](../isaura/cli.py#L156)). **Change:** refuse if the project exists with another access
+level; validate names against S3 rules (lowercase, 3–63 characters). Behaviour change: yes.
+
+**P5. `isaura destroy -pn X -v v1` without `-m` destroys the whole project.** *Proposed.* The version
+is ignored, and with `-y` there is no warning ([cli.py:348](../isaura/cli.py#L348)). **Change:** error
+when `--version` is given without `--model-id`. Behaviour change: yes.
+
+**P6. Unreadable index files are treated as absent, then overwritten.** *Proposed.* Any error while
+downloading `bloom.pkl` or `index.json` (timeout, server error, the MinIO lock error) gives an empty
+filter, which the caller later uploads over the real one
+([base.py:405](../isaura/base.py#L405)). During `push`, the cloud forgets every molecule other
+machines pushed. **Change:** only "not found" means new; any other error aborts. Behaviour change:
+yes (fails instead of corrupting).
+
+**P7. Direct writes into `isaura-public` / `isaura-private` are allowed.** *Decided: keep*
+(December 2026). Commit 8fb331a removed the CLI check that required `--force`, and it stays removed.
+**Change:** delete the `--force` option, which is still defined but unused.
+
+**P8. Two-machine `push` overwrites chunks.** *Proposed.* `push` copies chunk files by name, so a second
+machine's `chunk_1` replaces the first's; locally, two writers on one model pick the same next chunk
+number ([base.py:854](../isaura/base.py#L854)). Pinned by the strict xfail test
+`test_pushes_from_two_machines_keep_both`. **Change:** unique chunk names (for example a random
+suffix), so files never collide. Behaviour change: chunk file names.
+
+**P9. The Bloom filter checkpoint is uploaded before the rows it covers.** *Proposed.* Every 50,000
+molecules ([base.py:460](../isaura/base.py#L460)). A crash mid-write leaves the store claiming
+molecules it never wrote. **Change:** upload the filter only after the rows. Behaviour change: no
+(only after a crash).
+
+**P10. `bloom.pkl` is a Python pickle.** *Proposed* (later). Anyone who can write to a bucket can run
+code on every machine that reads it, and the format is tied to the unmaintained `pybloom-live`.
+**Change:** store the bit array and parameters in a plain format. For now record: bucket writers are
+trusted.
+
+**P11. `~/.isaura/.env` holds cloud secrets with default permissions** (readable by every local user
+on this machine: `-rw-rw-r--`). *Proposed.* **Change:** `chmod 600`. Behaviour change: no.
+
+**P12. The local MinIO listens on all network interfaces** with fixed credentials
+(`isaura/configs/docker-compose.yml`). *Proposed.* Anyone on the same network can read and write the
+local store. **Change:** bind to `127.0.0.1`; rename the container from `minio` to `isaura-minio`.
+
+---
+
+## 3. Wrong results and silent data loss
+
+**C1. Spaces around a molecule break reads.** *Proposed.* Writers strip spaces before the Bloom check
+but store the original value ([manage.py:353](../isaura/manage.py#L353),
+[base.py:1311](../isaura/base.py#L1311)). A read of the clean molecule passes the Bloom check and
+finds no row. **Change:** store the stripped value. Behaviour change: only for padded inputs.
+
+**C2. A file without an `input`/`smiles` column writes nothing, silently.** *Proposed.* Every row is
+dropped and reported as "duplicates skipped" (the cause of the eos3mk2/eos9ym3 header incident).
+Empty input cells are stored as the text `"nan"`. **Change:** fail on a missing column, drop empty
+inputs, report blanks separately from duplicates. Behaviour change: yes.
+
+**C3. Reads hide missing rows.** *Proposed.* When the Bloom filter says a molecule is stored but no row
+exists, the narrow DuckDB path returns fewer rows, the other paths return blank rows, and none
+reports it. A chunk that fails to download is skipped with a warning
+([stream.py:196](../isaura/stream.py#L196)), so its molecules come back blank and the command
+succeeds. **Change:** one contract for all read paths: one row per input, misses counted and
+reported; a failed download retries then fails. Behaviour change: yes.
+
+**C4. A read with any unstored molecule exits.** *Decided: change* (December 2026) to blank rows plus a warning. Exact mode stops with "inputs not indexed"
+([manage.py:584](../isaura/manage.py#L584)). The earlier plan said blank rows. Decide which is the
+contract. ersilia filters with `IsauraChecker` first, so it is not affected. The read returns a blank row
+for each unstored molecule and warns with the count, matching C3.
+
+**C5. ersilia's private reads stop ersilia.** *Decided: postponed* until isaura is ready. ersilia switches a reader to the private bucket by
+setting `reader.bucket`, but the reader keeps the public bucket's Bloom filter, finds the private
+molecules "not indexed" and calls `sys.exit`, which ersilia does not catch. **Change:** either a
+bucket change rebuilds the filter, or ersilia uses one reader per bucket (fits K6: change ersilia).
+Also fixed by R1 (exceptions instead of exit).
+
+**C6. Wide or narrow is decided from live GitHub metadata.** *Proposed.* If GitHub is unreachable or
+rate-limited, a 404 page is parsed as metadata ([metadata.py:117](../isaura/metadata.py#L117)) and a
+wide model is treated as narrow: written with 2 M-row chunks and `index.json`, read through DuckDB
+(out of memory). The reader also hardcodes `>= 100` instead of the configurable threshold.
+**Change:** record the layout in `catalog.json` at write time and read it from there; GitHub only
+as a fallback; a failed fetch is an error. Behaviour change: yes, when GitHub fails.
+
+**C7. Without `run_columns.csv`, types are guessed per batch.** *Proposed.* A missing or rate-limited
+file logs an error and the write continues with inferred types, which can differ between batches,
+breaking K1. Unknown declared types become strings. **Change:** fail, with an explicit override.
+
+**C8. Pulled integer columns with blanks become float64.** *Proposed.* `resolve_copy_types` reads types
+from the pandas frame, where an int32 column with nulls is already float64
+([parquet.py:252](../isaura/parquet.py#L252)). **Change:** take types from the Parquet schema.
+
+**C9. `remove` can rebuild an incomplete Bloom filter.** *Proposed.* For models with an `index.json`,
+membership and the rebuilt filter come from `index.json`, which wide writers stopped updating in
+workstream 4; molecules written since are dropped from the filter. A chunk that fails to rewrite or
+scan is skipped, yet the molecules are removed from the index. Models with repeated rows crash the
+index rebuild after the chunks were rewritten. **Change:** rebuild from the chunk files, abort before
+touching any index if a chunk fails, de-duplicate keys. Behaviour change: yes.
+
+**C10. `persist` and `pull` swallow errors.** *Proposed.* `_SinkWriter.add_rows` catches everything but
+`RuntimeError` (so a bad cast or failed upload becomes "0 rows added",
+[base.py:1342](../isaura/base.py#L1342)); a retry can store rows twice. **Change:** let errors abort
+the command.
+
+**C11. `pull` reports the wrong count.** *Proposed.* "N rows fetched" prints the total stored locally,
+not the rows pulled ([base.py:1671](../isaura/base.py#L1671)). Pulled models get no per-model
+`access.json`, so they cannot be persisted later.
+
+**C12. `inspect` ignores a `smiles` header** and reports 0 rows; it also decides presence from the index
+while `read` uses the Bloom filter, so the two can disagree. **Change:** same header handling and same
+membership test as `read`.
+
+**C13. Log messages lose text in square brackets.** *Proposed.* The console logger reads messages as
+Rich markup ([logging.py:38](../isaura/logging.py#L38)): `[stream]`, `[dtype]` and SMILES atoms like
+`[nH]` disappear (checked: `c1cc[nH]c1` prints as `c1ccc1`), and a message containing `[/` is lost.
+**Change:** `markup=False`.
+
+**C14. `isaura read -o` crashes on values with commas or quotes.** *Proposed.* The CSV writer uses
+`quoting_style="none"` ([progress.py](../isaura/progress.py)). **Change:** quote when needed.
+
+**C15. `persist -o DIR` crashes** after downloading every model in the project, not just the one asked
+for. *Proposed.* **Change:** remove `-o` from `persist` (a dump is not a persist).
+
+**C16. Catalog and stats can mix up `v1` and `v10`.** *Proposed.* Model prefixes have no trailing `/`
+([manage.py:1865](../isaura/manage.py#L1865)). **Change:** add it.
+
+---
+
+## 4. Robustness
+
+**R1. Library code calls `sys.exit`.** *Proposed.* `MinioStore`, the reader and others exit the process;
+ersilia catches `Exception`, not exits. **Change:** raise exceptions; only `cli.py` exits.
+
+**R2. Configuration has side effects and surprises.** *Proposed.* Importing isaura writes
+`~/.isaura/.env` and lets it override shell variables; about 70 variables are parsed at import, some
+with generic names (`BATCH`, `TIMEOUT`, `STORE_DIRECTORY`), so an unrelated `BATCH=small` breaks
+`import isaura`; `TIMEOUT` becomes a string when set. Layout-defining values
+(`WIDE_OUTPUT_DIM_THRESHOLD`, `BLOOM_FILENAME`) can be overridden, which makes existing data
+unreadable. A stale cloud IP is the fallback endpoint. **Change:** one settings object, no file
+written at import, shell wins over `.env`, `ISAURA_` prefix, layout values fixed, no hardcoded
+endpoint.
+
+**R3. Cloud credentials fall back to local ones.** *Proposed.* With cloud keys unset, isaura sends the
+local keys to the cloud endpoint ([base.py:198](../isaura/base.py#L198)). `pull`, `inspect` and
+`stats` use the public key pair even for `isaura-private`, unlike `push`. **Change:** one
+`cloud_credentials(bucket)` helper; require explicit keys.
+
+**R4. Network calls without timeouts.** *Proposed.* GitHub metadata fetches
+([metadata.py:19](../isaura/metadata.py#L19)) and the NNS posts (`timeout=None`) can hang forever.
+
+**R5. `pull` needs the local bucket to exist** but `create` refuses canonical names, so on a fresh
+machine the README's `isaura pull -pn isaura-public` fails. *Proposed.* **Change:** create it.
+
+**R6. `delete_prefix` ignores per-object errors** reported by S3 and counts them as deleted.
+*Proposed.*
+
+**R7. The DuckDB connection is a process-wide singleton.** *Proposed.* Creating one for another endpoint
+silently re-points every other user of it; `close()` leaves it broken; it installs `httpfs` (needs
+internet) even when unused. **Change:** one connection per configuration, created on first use.
+
+**R8. The logger takes over the host's logging.** *Proposed.* `logger.remove()` at import deletes every
+loguru sink in the process; errors are logged as `logger.error(e)`, so tracebacks are lost; ANSI
+colours are forced even when piped. **Change:** add only isaura's own sink; log exceptions with
+tracebacks; detect terminals.
+
+**R9. `catalog` and `info` report errors with exit code 0.** *Proposed.* Scripts cannot detect failure.
+
+**R10. Temporary directories leak after a crash or kill.** *Proposed.* **Change:** remove stale
+`isaura_*` directories at start-up.
+
+---
+
+## 5. Simplify (no behaviour change unless stated)
+
+**S1. One read engine instead of six combinations.** `read()`, `read_batched(ordered=True/False)` ×
+DuckDB / stream / wide. `read()` becomes `concat(read_batched())`; one source iterator per mode; the
+bounded external reorder replaces the unbounded in-memory one (`stream_parquet_filtered_ordered`
+keeps every row as a dict). Fixes C3 in one place.
+
+**S2. One writer core.** `IsauraWriter.write` and `_SinkWriter` duplicate the dedupe, register, flush
+and finalize logic and have drifted (merge vs overwrite of `access.json`, raise vs swallow). Share
+one core with a type-policy parameter (strict for writes, lossless for copies).
+
+**S3. One chunk path.** `ChunkState` has row-dict and DataFrame twins of every method
+(`flush`/`flush_df`, `_write_chunk`/`_write_chunk_df`, …). Keep the DataFrame/Arrow path only; the
+writer stops buffering up to 2 M Python dicts.
+
+**S4. One chunk-listing helper** (five copies today) and **one "count = catalog, else Parquet footers"
+helper** (four copies across `IsauraInspect` and `IsauraStat`, about 680 lines together, which
+disagree on sizes and types).
+
+**S5. One retry policy.** Three hand-written upload-retry loops sit on top of boto's own retries (up
+to 15 attempts).
+
+**S6. `IsauraChecker` becomes read-only.** Keep `seen_many` (K10); remove `register`, its checkpoint
+counter and `close`, which can only create Bloom/data disagreement.
+
+**S7. Compaction.** Add a step (at `push`, or `isaura compact`) that merges small chunks, since K4 adds
+one per write session. Behaviour change: chunk files.
+
+**S8. Split the two large modules** (`base.py` 1,797 lines, `manage.py` 2,341) as in the plan; keep
+`isaura.manage` importable with the old names (ersilia).
+
+**S9. Approximate search (NNS).** *Decided: optional extra* (`pip install isaura[nns]`). Disabled in the CLI, yet `pull` and `persist` still post every
+SMILES to `127.0.0.1:8080` with no timeout, and ersilia can still pass `approximate=True`.
+Without the extra, nothing is posted and `approximate=True` raises a clear error.
+
+**S10. Imports.** `helpers.py` star-imports `const` and `utils` and re-exports from eight modules under
+`noqa`, which hides dead code from ruff. Internal modules import from the real module.
+
+**S11. Naming.** `self.access_key` is the `access.json` object key while the `access_key` parameter is a
+credential; `STORE_DIRECTORY` is the temp directory; `secrete`; `writter`; tranche leftovers
+(`TrancheState`, `tranches`, dummy `rc=(1,1)` coordinates).
+
+---
+
+## 6. Remove (dead code, verified by search over `isaura/` and `tests/`)
+
+- `IsauraMover`, `_BaseTransfer._delete` and the commented-out `move` command.
+- `IsauraReader._reorder`, `_reorder_batched` (and the test stub), `IsauraWriter._set_schema`,
+  `_load_index` (approximate only).
+- `_BaseTransfer.select_rows`, `_load_index`, `_pull`, `self.base`, and the unused `self.bi` (which
+  downloads the Bloom filter and index on every `persist` and `pull` for nothing).
+- `ChunkState` append path (`_rows_in_remote` and the `open` branches) and `_rows_to_frame`;
+  `BloomIndex.rc`; `DuckDBMinio.close` and its `threads` argument.
+- `IsauraInspect.load_metadata`, `list_available`, `entries_from_chunks`, `find_chunk_keys`,
+  `find_any_chunk_key`, `list_objects`, `duckdb_columns`, the `heavy_index` branch and unused
+  parameters; unused `IsauraStat` and `IsauraPull` parameters.
+- Unused CLI options (`opt_model_opt`, `opt_ins_input_file`, `opt_access`, `opt_yes_flag`,
+  `opt_force_flag` unless P7 restores it, `opt_cloud`, `opt_isaura_dir`, `opt_stats_outdir`), the
+  ignored `stats --isaura-dir`, and the "h5" mention in `read -o`.
+- `utils.get_desc`, `utils.split_csv`, `stream._yield_filtered_chunks`,
+  `progress.track_write_progress`, `progress.spinner`, `configure.LOCAL_DEFAULTS`,
+  `query.chunked_query_batched` (and its tests), `PRAGMA enable_object_cache` (a no-op in DuckDB 1.3).
+- Constants `COLLECTION`, `IMMUTABLE_CHUNK_COLS_THRESHOLD`, `WIDE_READ_SLICE`; the NNS constants with S9.
+- Packaging: dependency `tqdm` (unused); add `numpy` and `click` (imported, not declared). Ship only
+  `figlet.txt`, `docker-compose.yml` and `minio.Dockerfile` (about 1.3 MB of images ship today);
+  remove `embedEtcd.yaml` and `user.yaml` with S9; add `license` and URLs to `pyproject.toml`.
+- `README.old.md`.
+
+---
+
+## 7. Performance (input for workstreams 3 and 4, measure first)
+
+- **Every narrow read downloads a whole chunk to learn the column names**
+  ([manage.py:595](../isaura/manage.py#L595)): read only the footer.
+- **Every wide read re-downloads the full `index.sqlite`** (its cache is keyed on the input list):
+  cache per reader.
+- **`persist` re-reads the whole project history on every call** (ersilia calls it after every write):
+  copy only molecules the destination does not have.
+- **`push` re-uploads every object** and relays `index.sqlite` and the ~129 MB `access.json` raw:
+  skip unchanged objects, merge metadata.
+- **`pull` downloads molecules that are already local:** subtract local Bloom hits first.
+- **Each write re-downloads and re-uploads the whole per-model `access.json`**, pretty-printed.
+- **Each Bloom checkpoint re-uploads the full filter and `index.json`** (several GB per full ingest).
+- **`write_batch_size` is given a byte size** (`PARQUET_DATA_PAGE_SIZE`, 1 MiB,
+  [parquet.py:60](../isaura/parquet.py#L60)); pyarrow reads it as a number of values per page.
+  Measured on synthetic data: larger files. Use `data_page_size` or the default, after a benchmark.
+- **Narrow row groups of 500,000 rows** limit DuckDB to about 3 threads per chunk: benchmark against
+  DuckDB's default (122,880).
+
+---
+
+## 8. Done
+
+- **Push trusted a partial `index.sqlite`.** Fixed in 2.4.4 (PR #37).
+- **`isaura read -o` failed on pyarrow 21.** Fixed on `perf/code-optimization` (commit 9927638).
