@@ -7,14 +7,15 @@ unnoticed. Golden files live in tests/golden/; regenerate with ISAURA_UPDATE_GOL
 import json
 import os
 import tempfile
+import uuid
 from pathlib import Path
 
 import pandas as pd
 import pytest
 
 from conftest import LOCAL_PRI, LOCAL_PUB, set_project_access
-from isaura.base import BloomIndex
-from isaura.const import CATALOG_FILE
+from isaura.base import BloomIndex, read_index_keys
+from isaura.const import ACCESS_FILE, CATALOG_FILE
 from isaura.manage import IsauraCopy, IsauraMolRemover, IsauraPush, IsauraReader, IsauraWriter
 from isaura.utils import get_base
 
@@ -157,22 +158,71 @@ def test_integer_column_rejects_fractions(project):
 
 
 # --- persist ------------------------------------------------------------------------------------
-@pytest.mark.parametrize("model,rows", KINDS)
-def test_persist_routes_public_and_private_molecules(project, model, rows):
+def stored_index_keys(store, bucket, model, version):
+  """Molecules listed in the model's exact index: index.sqlite (wide) or index.json (narrow)."""
+  base = get_base(model, version)
+  with tempfile.TemporaryDirectory() as d:
+    keys = read_index_keys(store, bucket, base, d)
+    if keys is None:
+      keys = list(BloomIndex(store, bucket, base, d).index or {})
+  return set(keys)
+
+
+def persist_mixed_project(project, model, rows):
+  """Write 10 public then 10 private molecules into a project and persist it."""
   b, v, store = project["bucket"], project["version"], project["store"]
-  public, private = [mol(i) for i in range(0, 10)], [mol(i) for i in range(10, 20)]
   write(model, v, b, rows(range(0, 10)))
   set_project_access(store, b, "private")
   write(model, v, b, rows(range(10, 20)))
-
   with IsauraCopy(model_id=model, model_version=v, bucket=b) as c:
-    n_private, n_public = c.copy()
+    counts = c.copy()
+  return [mol(i) for i in range(0, 10)], [mol(i) for i in range(10, 20)], counts
+
+
+@pytest.mark.parametrize("model,rows", KINDS)
+def test_persist_routes_public_and_private_molecules(project, model, rows):
+  b, v, store = project["bucket"], project["version"], project["store"]
+  public, private, (n_private, n_public) = persist_mixed_project(project, model, rows)
   assert (n_private, n_public) == (10, 10)
 
   assert seen(store, LOCAL_PUB, model, v, public + private) == set(public)
   assert seen(store, LOCAL_PRI, model, v, public + private) == set(private)
   pd.testing.assert_frame_equal(read(model, v, LOCAL_PUB, public), read(model, v, b, public))
   pd.testing.assert_frame_equal(read(model, v, LOCAL_PRI, private), read(model, v, b, private))
+
+
+def stored_access_tags(store, bucket, model, version):
+  with tempfile.TemporaryDirectory() as d:
+    local = os.path.join(d, ACCESS_FILE)
+    store.download_file(bucket, f"{get_base(model, version)}/{ACCESS_FILE}", local)
+    with open(local) as f:
+      return {r["input"]: r["access"] for r in json.load(f)}
+
+
+@pytest.mark.parametrize("model,rows", KINDS)
+def test_persist_gives_each_bucket_only_its_own_access_tags(project, model, rows):
+  v, store = project["version"], project["store"]
+  public, private, _ = persist_mixed_project(project, model, rows)
+  assert stored_access_tags(store, LOCAL_PUB, model, v) == dict.fromkeys(public, "public")
+  assert stored_access_tags(store, LOCAL_PRI, model, v) == dict.fromkeys(private, "private")
+
+  # A second project persisting into the same model adds to the tags instead of replacing them.
+  other = f"proj-{uuid.uuid4().hex[:10]}"
+  store.ensure_bucket(other)
+  set_project_access(store, other, "public")
+  write(model, v, other, rows(range(20, 25)))
+  with IsauraCopy(model_id=model, model_version=v, bucket=other) as c:
+    c.copy()
+  more = [mol(i) for i in range(20, 25)]
+  assert stored_access_tags(store, LOCAL_PUB, model, v) == dict.fromkeys(public + more, "public")
+
+
+@pytest.mark.parametrize("model,rows", KINDS)
+def test_persist_keeps_each_bucket_index_to_its_own_molecules(project, model, rows):
+  v, store = project["version"], project["store"]
+  public, private, _ = persist_mixed_project(project, model, rows)
+  assert stored_index_keys(store, LOCAL_PUB, model, v) == set(public), "public index lists other molecules"
+  assert stored_index_keys(store, LOCAL_PRI, model, v) == set(private), "private index lists other molecules"
 
 
 # --- remove -------------------------------------------------------------------------------------

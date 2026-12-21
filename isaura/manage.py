@@ -1178,8 +1178,8 @@ class IsauraCopy(_BaseTransfer):
   def copy(self):
     """Run the copy operation. Loads access metadata and routes rows to the right buckets."""
     logger.debug(f"[copy] starting model={self.model_id} v={self.model_version} bucket={self.bucket}")
-    meta_local, meta = self._load_metadata()
-    return self._copy(meta_local, meta)
+    _, meta = self._load_metadata()
+    return self._copy(meta)
 
 
 class IsauraMover(_BaseTransfer):
@@ -1189,8 +1189,8 @@ class IsauraMover(_BaseTransfer):
     """Copy data to the destination buckets, then delete all source objects."""
     t0 = time.time()
     logger.info(f"[move] starting model={self.model_id} v={self.model_version} bucket={self.bucket}")
-    meta_local, meta = self._load_metadata()
-    self._copy(meta_local, meta)
+    _, meta = self._load_metadata()
+    self._copy(meta)
     n = self._delete()
     logger.success(f"[move] done wiped={n} elapsed={time.time() - t0:.1f}s")
 

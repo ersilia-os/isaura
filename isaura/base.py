@@ -1,6 +1,7 @@
 import boto3, duckdb, gc, json, os, pandas as pd, pickle, pyarrow as pa, pyarrow.parquet as pq, requests, sqlite3, sys, time, uuid
 from isaura.const import INPUT_C as _INPUT_C, INDEX_SQLITE_FILE, INDEX_FORMAT, INDEX_GRANULARITY
 from botocore.config import Config
+from botocore.exceptions import ClientError
 from boto3.s3.transfer import TransferConfig
 from pybloom_live import ScalableBloomFilter
 from isaura.helpers import (
@@ -1270,19 +1271,22 @@ class _SinkWriter:
     self.model_id = model_id
     self.model_version = model_version
     self.base = get_base(model_id, model_version)
-    self.tmpdir = tmpdir
+    # Own subfolder: persist runs a public and a private writer side by side, and shared local
+    # files (index database, bloom, index.json) would mix their molecules.
+    self.tmpdir = os.path.join(tmpdir, f"sink_{uuid.uuid4().hex}")
+    os.makedirs(self.tmpdir)
     self.max_rows = int(max_rows or MAX_ROWS)
     self.store.ensure_bucket(self.bucket)
     # W4: wide models track molecules via index.sqlite + bloom, not the JSON index — skip
     # loading/writing it (saves ~300 MB RAM on wide writes/pulls). Narrow keeps the JSON index.
-    self.bi = BloomIndex(self.store, self.bucket, self.base, tmpdir, load_index=not is_wide(output_dimension))
+    self.bi = BloomIndex(self.store, self.bucket, self.base, self.tmpdir, load_index=not is_wide(output_dimension))
     self.chunk_state = ChunkState(
-      self.store, self.bucket, self.base, tmpdir, self.max_rows, output_dimension=output_dimension
+      self.store, self.bucket, self.base, self.tmpdir, self.max_rows, output_dimension=output_dimension
     )
     # W4: capture real (chunk, row_group) locations during wide writes (step 2 builds
     # index.sqlite from this). Wide-only; narrow path untouched.
     if self.chunk_state.wide:
-      self.chunk_state.loc_sink = LocationSink(os.path.join(tmpdir, "loc_index.sqlite"))
+      self.chunk_state.loc_sink = LocationSink(os.path.join(self.tmpdir, "loc_index.sqlite"))
     self.buffers = []
     self.buf_rows = 0
     self.schema_cols = None
@@ -1358,13 +1362,14 @@ class _SinkWriter:
     del merged
     gc.collect()
 
-  def finalize(self, metadata_local=None, schema_cols=None):
+  def finalize(self, access_records=None, schema_cols=None):
     """Flush any remaining buffered rows, persist the Bloom filter and index, and upload catalog.json.
 
     Should be called once after all add_rows() calls are complete.
 
     Args:
-        metadata_local: Optional local path to an access metadata file to upload alongside the data.
+        access_records: Optional access tags ({"input", "access"}) of the molecules routed to this
+            bucket; merged into the bucket's per-model access.json.
         schema_cols: Column schema to use if none was inferred during add_rows().
     """
     schema_cols = schema_cols or self.schema_cols
@@ -1382,14 +1387,36 @@ class _SinkWriter:
       self.chunk_state.loc_sink.close()
     gc.collect()
     self.bi.persist()
-    if metadata_local:
-      try:
-        self.store.upload_file(metadata_local, self.bucket, f"{self.base}/{ACCESS_FILE}")
-      except Exception:
-        pass
+    if access_records:
+      self._merge_access_records(access_records)
     entries = len(self.bi.index) if self.bi.index is not None else len(self.bi.sbf)
     chunks = len(self.chunk_state._list_chunks())
     upload_catalog_json(self.store, self.bucket, self.base, entries, chunks, self.tmpdir)
+
+  def _merge_access_records(self, records):
+    """Add these access tags to the bucket's per-model access.json; a molecule's new tag wins."""
+    key = f"{self.base}/{ACCESS_FILE}"
+    local = os.path.join(self.tmpdir, ACCESS_FILE)
+    merged = {}
+    if download_if_exists(self.store, self.bucket, key, local):
+      with open(local, encoding="utf-8") as f:
+        merged = {r["input"]: r for r in json.load(f) if r.get("input")}
+    merged.update((r["input"], r) for r in records)
+    with open(local, "w", encoding="utf-8") as f:
+      json.dump(list(merged.values()), f)
+    self.store.upload_file(local, self.bucket, key)
+
+
+def download_if_exists(store, bucket, key, local):
+  """Download key to local; False if it does not exist. Any other error raises, so callers
+  never mistake an unreadable file for a missing one and overwrite it."""
+  try:
+    store.download_file(bucket, key, local)
+    return True
+  except ClientError as e:
+    if e.response.get("Error", {}).get("Code") in ("404", "NoSuchKey"):
+      return False
+    raise
 
 
 def upload_catalog_json(store, bucket, base_prefix, entries, chunks, tmpdir):
@@ -1696,7 +1723,7 @@ class _BaseTransfer:
     if not found:
       logger.info(f"bucket empty: {self.bucket}")
 
-  def _copy(self, meta_local, meta_list):
+  def _copy(self, meta_list):
     """Route rows from the source bucket to the public and/or private buckets based on access metadata.
 
     Reads all rows for the wanted inputs, splits them by access level ("private" →
@@ -1706,7 +1733,6 @@ class _BaseTransfer:
     If self.output_dir is set, falls back to _dump() instead (local filesystem copy).
 
     Args:
-        meta_local: Local path to the access metadata file to upload alongside the data.
         meta_list: List of dicts with "input" and "access" keys defining routing.
 
     Returns:
@@ -1775,10 +1801,14 @@ class _BaseTransfer:
         logger.debug(
           f"[copy] batch={n_batches} priv={tp} pub={tu} elapsed={time.time() - t0:.1f}s rss={rss_mb():.0f}MB"
         )
+    # Each bucket gets only the access tags of the molecules routed to it.
+    tags = {"priv": [], "pub": []}
+    for inp, r in route.items():
+      tags[r].append({"input": inp, "access": "private" if r == "priv" else "public"})
     if w_priv:
-      w_priv.finalize(metadata_local=meta_local, schema_cols=schema_cols)
+      w_priv.finalize(access_records=tags["priv"], schema_cols=schema_cols)
     if w_pub:
-      w_pub.finalize(metadata_local=meta_local, schema_cols=schema_cols)
+      w_pub.finalize(access_records=tags["pub"], schema_cols=schema_cols)
     total = tp + tu
     if total > 0:
       try:

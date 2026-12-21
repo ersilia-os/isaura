@@ -71,7 +71,7 @@ a temporary file rebuilt from scratch on failure.
 
 ## 2. Privacy and data safety (fix first)
 
-**P1. `persist` copies the full list of private molecules into the public bucket.** *Proposed.*
+**P1. `persist` copied the full list of private molecules into the public bucket.** *Done* (each bucket now gets only its own tags, merged with the tags already there; an unreadable existing file stops the command instead of being overwritten; test `test_persist_gives_each_bucket_only_its_own_access_tags`).
 `_copy` passes the project's whole per-model `access.json` (public and private SMILES) to both the
 public and the private writer, which upload it verbatim
 ([base.py:1386](../isaura/base.py#L1386)). `push` then relays it to the cloud. It also overwrites
@@ -81,7 +81,7 @@ canonical buckets at all (the bucket is the tag). Behaviour change: yes. The clo
 private bucket is empty (December 2026), so nothing private was persisted and pushed: the remote is
 not affected, only local stores.
 
-**P2. `persist` of a wide model puts private molecules in the public `index.sqlite`.** *Proposed.* The
+**P2. `persist` of a wide model put private molecules in the public `index.sqlite`.** *Done* (each writer now has its own temporary folder; test `test_persist_keeps_each_bucket_index_to_its_own_molecules`). The
 public and private writers share one temporary index file (same `tmpdir_sinkw`,
 [base.py:1285](../isaura/base.py#L1285)), so each uploaded index lists both sets. Reproduced locally.
 The inflated public index also makes `push` add private keys to the cloud public Bloom filter.
