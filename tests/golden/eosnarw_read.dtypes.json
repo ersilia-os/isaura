@@ -1,0 +1,7 @@
+{
+ "key": "object",
+ "input": "object",
+ "score": "float32",
+ "count": "float64",
+ "label": "object"
+}

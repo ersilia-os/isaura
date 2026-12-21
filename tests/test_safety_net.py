@@ -1,0 +1,243 @@
+"""Workstream 1 safety net: end-to-end behaviour on a throwaway MinIO (see conftest.py).
+
+These pin what isaura does today, so refactors in later workstreams cannot change it
+unnoticed. Golden files live in tests/golden/; regenerate with ISAURA_UPDATE_GOLDEN=1.
+"""
+
+import json
+import os
+import tempfile
+from pathlib import Path
+
+import pandas as pd
+import pytest
+
+from conftest import LOCAL_PRI, LOCAL_PUB, set_project_access
+from isaura.base import BloomIndex
+from isaura.const import CATALOG_FILE
+from isaura.manage import IsauraCopy, IsauraMolRemover, IsauraPush, IsauraReader, IsauraWriter
+from isaura.utils import get_base
+
+NARROW, WIDE = "eosnarw", "eoswide"
+CLOUD_PUB = "isaura-public"  # push's hardcoded destination
+GOLDEN = Path(__file__).parent / "golden"
+
+
+# --- Data ---------------------------------------------------------------------------------------
+def mol(i):
+  return f"MOL{i:04d}"
+
+
+def narrow_rows(ids, shift=0.0):
+  """3 outputs: float with blanks, integer with blanks (so pandas holds it as float), string."""
+  return pd.DataFrame([
+    {
+      "key": f"key{i:04d}",
+      "input": mol(i),
+      "score": float("nan") if i % 7 == 3 else i / 10 + shift,
+      "count": None if i % 13 == 4 else i * 3,
+      "label": "" if i % 11 == 5 else f"L{i % 4}",
+    }
+    for i in ids
+  ])
+
+
+def wide_rows(ids, shift=0.0):
+  """120 float outputs, one blank cell every 7th molecule."""
+  rows = []
+  for i in ids:
+    row = {"key": f"key{i:04d}", "input": mol(i)}
+    for j in range(120):
+      row[f"f{j:03d}"] = (i * 1000 + j) / 10 + shift
+    if i % 7 == 3:
+      row["f005"] = float("nan")
+    rows.append(row)
+  return pd.DataFrame(rows)
+
+
+KINDS = [pytest.param(NARROW, narrow_rows, id="narrow"), pytest.param(WIDE, wide_rows, id="wide")]
+
+
+# --- Helpers ------------------------------------------------------------------------------------
+def write(model, version, bucket, df):
+  with IsauraWriter(input_csv=None, model_id=model, model_version=version, bucket=bucket) as w:
+    w.write(df=df, show_progress=False)
+
+
+def read(model, version, bucket, inputs):
+  with IsauraReader(
+    model_id=model, model_version=version, input_csv=None, approximate=False, bucket=bucket
+  ) as r:
+    return r.read(df=pd.DataFrame({"input": inputs}))
+
+
+def seen(store, bucket, model, version, inputs):
+  """Which inputs the stored Bloom filter claims."""
+  with tempfile.TemporaryDirectory() as d:
+    bi = BloomIndex(store, bucket, get_base(model, version), d, load_index=False)
+    return {i for i in inputs if bi.seen(i)}
+
+
+def catalog_entries(store, bucket, model, version):
+  with tempfile.TemporaryDirectory() as d:
+    local = os.path.join(d, CATALOG_FILE)
+    store.download_file(bucket, f"{get_base(model, version)}/{CATALOG_FILE}", local)
+    with open(local) as f:
+      return json.load(f)["entries"]
+
+
+def check_golden(name, df):
+  csv_path, types_path = GOLDEN / f"{name}.csv", GOLDEN / f"{name}.dtypes.json"
+  text = df.to_csv(index=False, lineterminator="\n")
+  types = {c: str(t) for c, t in df.dtypes.items()}
+  if os.getenv("ISAURA_UPDATE_GOLDEN"):
+    GOLDEN.mkdir(exist_ok=True)
+    csv_path.write_text(text)
+    types_path.write_text(json.dumps(types, indent=1) + "\n")
+  assert types == json.loads(types_path.read_text()), "column dtypes changed"
+  assert text == csv_path.read_text(), "read output changed (values, blanks, order or formatting)"
+
+
+# --- Golden round trip --------------------------------------------------------------------------
+@pytest.mark.parametrize("model,rows", KINDS)
+def test_golden_round_trip(project, model, rows):
+  b, v = project["bucket"], project["version"]
+  write(model, v, b, rows(range(0, 30)))
+  # Second session (the ersilia pattern); 25-29 are already stored, so their new values are skipped.
+  write(model, v, b, rows(range(25, 45), shift=1000))
+  query = [mol(i) for i in (44, 3, 3, 0, 27, 12, 44, 31, 7, 5, 4, 26)]
+  out = read(model, v, b, query)
+  assert list(out["input"]) == query, "rows must come back in input order, repeats included"
+  check_golden(f"{model}_read", out)
+  assert catalog_entries(project["store"], b, model, v) == 45
+
+
+def test_read_of_unstored_molecule_exits(project):
+  b, v = project["bucket"], project["version"]
+  write(NARROW, v, b, narrow_rows(range(5)))
+  with pytest.raises(SystemExit):
+    read(NARROW, v, b, [mol(0), "NOT_STORED"])
+
+
+# --- Strict types -------------------------------------------------------------------------------
+def test_bad_value_in_float_column_fails_and_stores_nothing(project):
+  b, v, store = project["bucket"], project["version"], project["store"]
+  write(NARROW, v, b, narrow_rows(range(5)))
+  bad = narrow_rows(range(5, 10))
+  bad["score"] = bad["score"].astype(object)
+  bad.loc[bad.index[2], "score"] = "not-a-number"
+  with pytest.raises(ValueError, match="failed to cast"):
+    write(NARROW, v, b, bad)
+  assert not seen(store, b, NARROW, v, [mol(i) for i in range(5, 10)])
+  assert catalog_entries(store, b, NARROW, v) == 5
+  assert len(read(NARROW, v, b, [mol(i) for i in range(5)])) == 5
+
+
+@pytest.mark.parametrize(
+  "counts",
+  [pd.Series(["535.0", "7", "12"], dtype=object), pd.Series([535.0, 7.0, 12.0])],
+  ids=["text", "float"],
+)
+def test_integer_column_accepts_whole_numbers(project, counts):
+  b, v = project["bucket"], project["version"]
+  df = narrow_rows(range(3))
+  df["count"] = counts
+  write(NARROW, v, b, df)
+  out = read(NARROW, v, b, [mol(i) for i in range(3)])
+  assert list(out["count"]) == [535, 7, 12]
+  assert pd.api.types.is_integer_dtype(out["count"])
+
+
+def test_integer_column_rejects_fractions(project):
+  b, v = project["bucket"], project["version"]
+  df = narrow_rows(range(3))
+  df["count"] = pd.Series(["535.5", 7, 12], dtype=object)
+  with pytest.raises(ValueError, match="failed to cast"):
+    write(NARROW, v, b, df)
+
+
+# --- persist ------------------------------------------------------------------------------------
+@pytest.mark.parametrize("model,rows", KINDS)
+def test_persist_routes_public_and_private_molecules(project, model, rows):
+  b, v, store = project["bucket"], project["version"], project["store"]
+  public, private = [mol(i) for i in range(0, 10)], [mol(i) for i in range(10, 20)]
+  write(model, v, b, rows(range(0, 10)))
+  set_project_access(store, b, "private")
+  write(model, v, b, rows(range(10, 20)))
+
+  with IsauraCopy(model_id=model, model_version=v, bucket=b) as c:
+    n_private, n_public = c.copy()
+  assert (n_private, n_public) == (10, 10)
+
+  assert seen(store, LOCAL_PUB, model, v, public + private) == set(public)
+  assert seen(store, LOCAL_PRI, model, v, public + private) == set(private)
+  pd.testing.assert_frame_equal(read(model, v, LOCAL_PUB, public), read(model, v, b, public))
+  pd.testing.assert_frame_equal(read(model, v, LOCAL_PRI, private), read(model, v, b, private))
+
+
+# --- remove -------------------------------------------------------------------------------------
+@pytest.mark.parametrize("model,rows", KINDS)
+def test_remove_then_read(project, model, rows, tmp_path):
+  b, v, store = project["bucket"], project["version"], project["store"]
+  write(model, v, b, rows(range(20)))
+  gone = [2, 5, 11]
+  keep = [mol(i) for i in range(20) if i not in gone]
+  before = read(model, v, b, keep)
+  first_col = before.columns[2]  # first output column (after key, input)
+  old_values = read(model, v, b, [mol(i) for i in gone])[first_col]
+
+  csv_path = tmp_path / "remove.csv"
+  pd.DataFrame({"input": [mol(i) for i in gone] + ["NOT_STORED"]}).to_csv(csv_path, index=False)
+  with IsauraMolRemover(model_id=model, model_version=v, bucket=b, input_csv=str(csv_path)) as r:
+    assert r.remove(show_progress=False) == (3, 1)
+
+  pd.testing.assert_frame_equal(read(model, v, b, keep), before)
+  assert not seen(store, b, model, v, [mol(i) for i in gone]), "Bloom filter still claims removed molecules"
+  assert catalog_entries(store, b, model, v) == 17
+  # Removed molecules can be written again (not skipped as duplicates).
+  write(model, v, b, rows(gone, shift=500))
+  again = read(model, v, b, [mol(i) for i in gone])
+  assert list(again["input"]) == [mol(i) for i in gone]
+  assert (again[first_col] - old_values).round(3).tolist() == [500.0] * len(gone), "new values must be stored"
+  assert catalog_entries(store, b, model, v) == 20
+
+
+# --- push ---------------------------------------------------------------------------------------
+def _unique_version():
+  return f"v{os.urandom(4).hex()}"
+
+
+@pytest.mark.parametrize("model,rows", KINDS)
+def test_two_pushes_of_different_molecules_keep_both(s3, fake_models, model, rows):
+  v = _unique_version()
+  write(model, v, LOCAL_PUB, rows(range(0, 15)))
+  IsauraPush(model, v, LOCAL_PUB).push()
+  write(model, v, LOCAL_PUB, rows(range(15, 30)))
+  IsauraPush(model, v, LOCAL_PUB).push()
+
+  everything = [mol(i) for i in range(30)]
+  pd.testing.assert_frame_equal(read(model, v, CLOUD_PUB, everything), read(model, v, LOCAL_PUB, everything))
+  assert catalog_entries(s3, CLOUD_PUB, model, v) == 30
+
+
+@pytest.mark.xfail(
+  strict=True,
+  reason="Known issue (workstream 2): push copies chunk files by name, so a second machine's "
+  "chunk_1 overwrites the first machine's chunk_1 on the cloud.",
+)
+@pytest.mark.parametrize("model,rows", KINDS)
+def test_pushes_from_two_machines_keep_both(s3, fake_models, monkeypatch, model, rows):
+  import isaura.manage
+
+  v = _unique_version()
+  write(model, v, LOCAL_PUB, rows(range(0, 15)))
+  IsauraPush(model, v, LOCAL_PUB).push()
+
+  machine2 = "test-machine2-public"
+  s3.ensure_bucket(machine2)
+  monkeypatch.setattr(isaura.manage, "PUB", machine2)
+  write(model, v, machine2, rows(range(15, 30)))
+  IsauraPush(model, v, machine2).push()
+
+  first = [mol(i) for i in range(15)]
+  pd.testing.assert_frame_equal(read(model, v, CLOUD_PUB, first), read(model, v, LOCAL_PUB, first))
