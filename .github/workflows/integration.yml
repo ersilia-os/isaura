@@ -12,8 +12,6 @@ jobs:
   lint:
     name: Lint (ruff)
     runs-on: ubuntu-latest
-    # Report-only until workstream 2 clears the existing warnings; then delete this line.
-    continue-on-error: true
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -26,8 +24,9 @@ jobs:
       - name: Install ruff
         run: pip install "ruff>=0.12.9"
 
+      # Report-only until workstream 2 clears the existing warnings; then drop --exit-zero.
       - name: Run ruff
-        run: ruff check .
+        run: ruff check . --exit-zero
 
   tests:
     name: Unit and integration tests
@@ -48,9 +47,13 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
 
-      # tests/conftest.py starts a throwaway MinIO from this image for each session.
-      - name: Pull MinIO image
-        run: docker pull quay.io/minio/minio:RELEASE.2025-09-07T16-13-09Z
+      # MinIO no longer publishes images; build the same one `isaura engine` uses.
+      # tests/conftest.py starts a throwaway MinIO from it for each session.
+      - name: Build MinIO image
+        run: |
+          docker build -t isaura-minio:RELEASE.2025-09-07T16-13-09Z \
+            --build-arg MINIO_RELEASE=RELEASE.2025-09-07T16-13-09Z \
+            -f isaura/configs/minio.Dockerfile isaura/configs
 
       - name: Run tests
         run: pytest tests -v --tb=short

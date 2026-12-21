@@ -26,7 +26,10 @@ def _free_port():
     return s.getsockname()[1]
 
 
-S3_IMAGE = "quay.io/minio/minio:RELEASE.2025-09-07T16-13-09Z"
+# Same image as `isaura engine`: MinIO no longer publishes images, so it is built from source.
+S3_RELEASE = "RELEASE.2025-09-07T16-13-09Z"
+S3_IMAGE = f"isaura-minio:{S3_RELEASE}"
+_CONFIGS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "isaura", "configs")
 S3_PORT = _free_port()
 S3_ENDPOINT = f"http://127.0.0.1:{S3_PORT}"
 S3_KEY, S3_SECRET = "isauratest", "isauratest123"
@@ -94,6 +97,15 @@ def s3():
   """A fresh MinIO in docker for the whole session, removed afterwards."""
   if shutil.which("docker") is None:
     pytest.skip("docker is needed for the MinIO-backed tests")
+  have = subprocess.run(["docker", "image", "inspect", S3_IMAGE], env=_REAL_ENV, capture_output=True)
+  if have.returncode != 0:
+    build = [
+      "docker", "build", "-t", S3_IMAGE, "--build-arg", f"MINIO_RELEASE={S3_RELEASE}",
+      "-f", os.path.join(_CONFIGS, "minio.Dockerfile"), _CONFIGS,
+    ]
+    r = subprocess.run(build, env=_REAL_ENV, capture_output=True, text=True)
+    if r.returncode != 0:
+      pytest.skip(f"could not build {S3_IMAGE}: {r.stderr.strip()[-500:]}")
   name = f"isaura-test-{uuid.uuid4().hex[:8]}"
   cmd = [
     "docker", "run", "-d", "--rm", "--name", name, "-p", f"127.0.0.1:{S3_PORT}:9000",
