@@ -240,9 +240,10 @@ class TestDestroyNegative:
     """destroy with --model-id but without --version must fail."""
     cli_fails("destroy", "-pn", cfg["src"], "-m", cfg["model"], "--yes")
 
-  def test_destroy_reserved_bucket_without_model(self):
+  def test_destroy_reserved_bucket_without_model(self, cfg):
     """destroy of a canonical bucket without specifying a model must fail."""
-    cli_fails("destroy", "-pn", "isaura-public", "--yes")
+    r = cli_fails("destroy", "-pn", PUB, "--yes")
+    assert "reserved" in r.stdout
 
   def test_destroy_missing_project_name(self, cfg):
     """destroy without --project-name must fail."""
