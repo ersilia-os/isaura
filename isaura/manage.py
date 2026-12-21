@@ -421,6 +421,18 @@ class IsauraWriter:
     self.close()
 
 
+def molecule_header(columns, source):
+  """Return the molecule column ("input", else "smiles") among columns; raise ValueError if neither."""
+  header = next((c for c in INPUT_C if c in columns), None)
+  if header is None:
+    raise ValueError(
+      f"No molecule column found in {source}. Expected a header named one of "
+      f"{list(INPUT_C)}, but found: {list(columns) or 'no columns'}. "
+      f"Rename the column to 'input' or 'smiles' and try again."
+    )
+  return header
+
+
 class IsauraReader:
   """Retrieves precalculated model outputs from MinIO for a list of molecule inputs.
 
@@ -542,15 +554,11 @@ class IsauraReader:
     loudly here naming the expected vs actual headers instead of silently
     collecting no inputs.
     """
-    header = next((c for c in INPUT_C if c in columns), None)
-    if header is None:
-      logger.error(
-        f"No molecule column found in {source}. Expected a header named one of "
-        f"{list(INPUT_C)}, but found: {list(columns) or 'no columns'}. "
-        f"Rename the column to 'input' or 'smiles' and try again."
-      )
+    try:
+      return molecule_header(columns, source)
+    except ValueError as e:
+      logger.error(str(e))
       sys.exit(1)
-    return header
 
   def _prepare_read(self, df=None):
     """Validate inputs and resolve them to queryable molecule strings.
@@ -1845,6 +1853,21 @@ class IsauraInspect:
             owner[smi] = b
     return (union, owner)
 
+  def _bloom_seen(self, wanted):
+    """Inputs the Bloom filter of any selected model claims; the same membership test read uses (C12)."""
+    found, todo = set(), set(wanted)
+    for b in self.buckets():
+      store = self._clients(b)[0]
+      for mid, mv in self.iter_models(b):
+        if not todo:
+          return found
+        d = os.path.join(self._tmp(), f"bloom_{uuid.uuid4().hex}")
+        bi = BloomIndex(store, b, get_base(mid, mv), d, load_index=False)
+        hits = {v for v in todo if bi.seen(v)}
+        found |= hits
+        todo -= hits
+    return found
+
   def list_available(self, output_csv=None):
     """Return a DataFrame of all stored inputs with a single column: input."""
     _, owner = self._indices_union(force=self.cloud)
@@ -1856,12 +1879,14 @@ class IsauraInspect:
   def inspect_inputs(self, input_csv, output_csv=None):
     """Check which inputs from input_csv are available in the store.
 
-    Returns a DataFrame with a single column: input.
+    Returns a DataFrame with a single column: input. Raises ValueError without an input/smiles column.
     """
-    _, owner = self._indices_union(force=self.cloud)
     with open(input_csv, newline="", encoding="utf-8") as f:
-      wanted = [(r.get("input") or "").strip() for r in csv.DictReader(f) if (r.get("input") or "").strip()]
-    df = pd.DataFrame([{"input": s} for s in wanted if s in owner])
+      reader = csv.DictReader(f)
+      col = molecule_header(reader.fieldnames or [], input_csv)  # C12: same header rule as read
+      wanted = [v for v in ((r.get(col) or "").strip() for r in reader) if v]
+    found = self._bloom_seen(wanted)
+    df = pd.DataFrame([{"input": s} for s in wanted if s in found])
     if output_csv:
       df.to_csv(output_csv, index=False)
     return df

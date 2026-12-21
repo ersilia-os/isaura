@@ -425,8 +425,12 @@ def cmd_inspect(model_id, version, project_name, input_file, output_file, cloud)
     ctx = console.status("Inspecting...", spinner="dots")
   else:
     ctx = contextlib.nullcontext()
-  with ctx:
-    df = insp.inspect_inputs(input_file, output_file)
+  try:
+    with ctx:
+      df = insp.inspect_inputs(input_file, output_file)
+  except ValueError as e:
+    logger.error(str(e))
+    sys.exit(1)
   logger.info(f"wrote {len(df)} rows → {output_file}")
 
 

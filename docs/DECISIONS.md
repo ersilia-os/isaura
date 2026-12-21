@@ -200,7 +200,7 @@ the command.
 not the rows pulled ([base.py:1671](../isaura/base.py#L1671)). Pulled models get no per-model
 `access.json`, so they cannot be persisted later.
 
-**C12. `inspect` ignores a `smiles` header** and reports 0 rows; it also decides presence from the index
+**C12. `inspect` ignores a `smiles` header** *Done* (December 2026: inspect -i accepts input or smiles (ValueError, clean CLI error, otherwise) and decides presence with each model's Bloom filter; tests test_c12_inspect_accepts_input_or_smiles_header, test_c12_inspect_without_molecule_column_raises, test_c12_inspect_uses_bloom_filter_like_read). It reported 0 rows; it also decides presence from the index
 while `read` uses the Bloom filter, so the two can disagree. **Change:** same header handling and same
 membership test as `read`.
 

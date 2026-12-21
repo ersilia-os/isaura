@@ -494,3 +494,33 @@ def test_c16_inspect_and_stats_keep_v1_and_v10_apart(project):
   assert [m["chunks"] for m in insp.inspect_models(b)] == [len(own)]
   _, _, chunks, _ = IsauraStat(project_name=b)._collect_objects(b, NARROW, v)
   assert sorted(k for k, _ in chunks) == sorted(own)
+
+
+def _inspect_inputs(bucket, model, version, tmp_path, header, inputs):
+  from isaura.manage import IsauraInspect
+  csv_in = tmp_path / "in.csv"
+  pd.DataFrame({header: inputs}).to_csv(csv_in, index=False)
+  insp = IsauraInspect(model_id=model, model_version=version, project_name=bucket)
+  return list(insp.inspect_inputs(str(csv_in))["input"])
+
+
+@pytest.mark.parametrize("header", ["input", "smiles"])
+def test_c12_inspect_accepts_input_or_smiles_header(project, tmp_path, header):
+  b, v = project["bucket"], project["version"]
+  write(NARROW, v, b, narrow_rows(range(3)))
+  assert _inspect_inputs(b, NARROW, v, tmp_path, header, [mol(2), "NOT_STORED", mol(0)]) == [mol(2), mol(0)]
+
+
+def test_c12_inspect_without_molecule_column_raises(project, tmp_path):
+  b, v = project["bucket"], project["version"]
+  write(NARROW, v, b, narrow_rows(range(3)))
+  with pytest.raises(ValueError, match="No molecule column.*molecule"):
+    _inspect_inputs(b, NARROW, v, tmp_path, "molecule", [mol(0)])
+
+
+def test_c12_inspect_uses_bloom_filter_like_read(project, tmp_path):
+  b, v, store = project["bucket"], project["version"], project["store"]
+  write(NARROW, v, b, narrow_rows(range(3)))
+  store.client.delete_object(Bucket=b, Key=f"{get_base(NARROW, v)}/index.json")  # read never needs it
+  assert len(read(NARROW, v, b, [mol(1)])) == 1
+  assert _inspect_inputs(b, NARROW, v, tmp_path, "input", [mol(1)]) == [mol(1)]
