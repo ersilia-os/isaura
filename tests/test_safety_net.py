@@ -114,11 +114,136 @@ def test_golden_round_trip(project, model, rows):
   assert catalog_entries(project["store"], b, model, v) == 45
 
 
-def test_read_of_unstored_molecule_exits(project):
+# --- Read contract (C3, C4): one row per input, in input order, blanks for misses ---------------
+READ_MODES = [
+  pytest.param(NARROW, narrow_rows, False, id="narrow-duckdb"),
+  pytest.param(NARROW, narrow_rows, True, id="narrow-stream"),
+  pytest.param(WIDE, wide_rows, False, id="wide"),
+]
+
+
+def capture_warnings(monkeypatch):
+  from isaura.logging import logger
+
+  warns = []
+  monkeypatch.setattr(logger, "warning", warns.append)
+  return warns
+
+
+def force_stream(monkeypatch, on):
+  import isaura.manage
+
+  if on:
+    monkeypatch.setattr(isaura.manage, "STREAM_PARQUET_THRESHOLD", 1)
+
+
+def assert_blank_rows(out, rows, query, blanks):
+  assert list(out["input"]) == query
+  for i, q in enumerate(query):
+    row = out.iloc[i]
+    if q in blanks:
+      assert row.drop("input").isna().all(), f"row {i} ({q}) should be blank"
+    else:
+      assert row["key"] == f"key{int(q[3:]):04d}"
+  assert list(out.columns) == list(rows([0]).columns)
+
+
+@pytest.mark.parametrize("model,rows,stream", READ_MODES)
+def test_c4_unstored_molecules_read_as_blank_rows_with_one_warning(project, monkeypatch, model, rows, stream):
   b, v = project["bucket"], project["version"]
+  write(model, v, b, rows(range(5)))
+  force_stream(monkeypatch, stream)
+  warns = capture_warnings(monkeypatch)
+  query = [mol(1), "NOT_STORED", mol(0), "NOT_STORED", mol(1), "ALSO_MISSING"]
+  out = read(model, v, b, query)
+  assert_blank_rows(out, rows, query, {"NOT_STORED", "ALSO_MISSING"})
+  assert len(warns) == 1 and "2 of 4 molecules are not stored" in warns[0] and "NOT_STORED" in warns[0]
+  # Only unstored molecules: still one blank row each, with the model's columns.
+  out = read(model, v, b, ["NOT_STORED", "ALSO_MISSING"])
+  assert_blank_rows(out, rows, ["NOT_STORED", "ALSO_MISSING"], {"NOT_STORED", "ALSO_MISSING"})
+
+
+@pytest.mark.parametrize("model,rows,stream", READ_MODES)
+def test_c3_molecule_in_bloom_without_row_is_padded_and_reported(project, monkeypatch, model, rows, stream):
+  b, v, store = project["bucket"], project["version"], project["store"]
+  write(model, v, b, rows(range(5)))
+  with tempfile.TemporaryDirectory() as d:  # the filter claims GHOST, no chunk holds it
+    bi = BloomIndex(store, b, get_base(model, v), d, load_index=False)
+    bi.register("GHOST")
+    bi.persist()
+  force_stream(monkeypatch, stream)
+  warns = capture_warnings(monkeypatch)
+  query = [mol(2), "GHOST", mol(0)]
+  assert_blank_rows(read(model, v, b, query), rows, query, {"GHOST"})
+  assert len(warns) == 1 and "1 molecules are marked as stored" in warns[0] and "GHOST" in warns[0]
+  # ordered=False (pull) yields found rows only, never a blank row.
+  with IsauraReader(model_id=model, model_version=v, input_csv=None, approximate=False, bucket=b) as r:
+    found = pd.concat(list(r.read_batched(df=pd.DataFrame({"input": query}), ordered=False)))
+  assert sorted(found["input"]) == [mol(0), mol(2)]
+
+
+def test_c3_duplicate_stored_row_returns_one_row_per_input(project):
+  import pyarrow.parquet as pq
+
+  b, v, store = project["bucket"], project["version"], project["store"]
   write(NARROW, v, b, narrow_rows(range(5)))
-  with pytest.raises(SystemExit):
-    read(NARROW, v, b, [mol(0), "NOT_STORED"])
+  chunk = next(o["Key"] for o in store.list_keys(b, f"{get_base(NARROW, v)}/") if o["Key"].endswith(".parquet"))
+  with tempfile.TemporaryDirectory() as d:  # a second chunk holding another copy of MOL0001
+    local = os.path.join(d, "c.parquet")
+    store.download_file(b, chunk, local)
+    t = pq.read_table(local)
+    pq.write_table(t.filter(pd.Series(t.column("input").to_pylist()).eq(mol(1)).to_numpy()), local)
+    store.upload_file(local, b, chunk.replace("chunk_1.parquet", "chunk_2.parquet"))
+  query = [mol(1), mol(0), mol(1)]
+  out = read(NARROW, v, b, query)
+  assert list(out["input"]) == query
+  assert list(out["key"]) == ["key0001", "key0000", "key0001"]
+
+
+@pytest.mark.parametrize("model,rows,stream", [p for p in READ_MODES if p.id != "narrow-duckdb"])
+@pytest.mark.parametrize("failures,ok", [(2, True), (99, False)], ids=["recovers", "fails"])
+def test_c3_failed_chunk_download_is_retried_then_fails_the_read(
+  project, monkeypatch, model, rows, stream, failures, ok
+):
+  import isaura.stream
+  from isaura.base import MinioStore
+
+  b, v = project["bucket"], project["version"]
+  write(model, v, b, rows(range(5)))
+  query = [mol(3), mol(0)]
+  force_stream(monkeypatch, stream)
+  before = read(model, v, b, query)
+  monkeypatch.setattr(isaura.stream, "DOWNLOAD_BACKOFF", 0)
+  real, calls = MinioStore.download_file, []
+
+  def flaky(self, bucket, key, local):
+    if "/chunk_" in key and len(calls) < failures:
+      calls.append(key)
+      raise RuntimeError("simulated download failure")
+    return real(self, bucket, key, local)
+
+  monkeypatch.setattr(MinioStore, "download_file", flaky)
+  if ok:
+    pd.testing.assert_frame_equal(read(model, v, b, query), before)
+    assert len(calls) == 2
+  else:
+    with pytest.raises(SystemExit):
+      read(model, v, b, query)
+    assert len(calls) == isaura.stream.DOWNLOAD_RETRIES + 1
+
+
+@pytest.mark.parametrize("model,rows", KINDS)
+def test_c4_pull_skips_unstored_molecules(project, monkeypatch, tmp_path, model, rows):
+  b, v, store = project["bucket"], project["version"], project["store"]
+  write(model, v, b, rows(range(4)))
+  dst = f"proj-{uuid.uuid4().hex[:10]}"
+  store.ensure_bucket(dst)
+  warns = capture_warnings(monkeypatch)
+  added = pull_from(monkeypatch, b, model, v, dst, [mol(i) for i in range(4)] + ["NOT_STORED"], tmp_path)
+  assert added == 4
+  assert catalog_entries(store, dst, model, v) == 4
+  assert not seen(store, dst, model, v, ["NOT_STORED"])
+  assert any("NOT_STORED" in w and "skipped" in w for w in warns)
 
 
 # --- Strict types -------------------------------------------------------------------------------

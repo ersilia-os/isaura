@@ -547,20 +547,20 @@ class IsauraReader:
       logger.error(str(e))
       sys.exit(1)
 
-  def _prepare_read(self, df=None):
+  def _prepare_read(self, df=None, missing_note="they come back as blank rows"):
     """Validate inputs and resolve them to queryable molecule strings.
 
-    In exact mode: checks the Bloom filter and exits if any inputs are missing.
-    In approximate mode: loads the NNS index and replaces inputs with their
-    nearest stored neighbors.
+    Exact mode: the Bloom filter marks unstored inputs; one warning names them (C4: no exit).
+    Approximate mode: replaces inputs with their nearest stored neighbors.
 
     Returns:
-        Tuple of (start_time, resolved_wanted_list, header_column_name).
+        Tuple of (start_time, resolved_wanted_list, header_column_name, unstored_set).
     """
     # Only the input_csv path (df=None) is cached; a df may differ on every call.
     if df is None and hasattr(self, "_cached_prepare"):
       return self._cached_prepare
     index = None
+    unstored = set()
     t0 = time.time()
     wanted, header = self._wanted(df=df)
     if self.approximate:
@@ -579,19 +579,21 @@ class IsauraReader:
     else:
       logger.debug(f"[read:prepare] exact mode — checking bloom filter for {len(wanted)} inputs")
       bloom_t0 = time.perf_counter()
-      missing = [v for v in wanted if not self.bi.seen(v)]
+      missing = list(dict.fromkeys(v for v in wanted if not self.bi.seen(v)))
       bloom_dt = time.perf_counter() - bloom_t0
       logger.debug(f"[read:prepare] bloom check done in {bloom_dt:.3f}s missing={len(missing)}")
       if missing:
-        logger.error(
-          f"inputs not indexed: {missing[:5]}{('...' if len(missing) > 5 else '')} total_missing={len(missing)}"
+        ex = ", ".join(missing[:5]) + (", ..." if len(missing) > 5 else "")
+        logger.warning(
+          f"{len(missing)} of {len(set(wanted))} molecules are not stored for {self.pref} in {self.bucket}; "
+          f"{missing_note}: {ex}"
         )
-        sys.exit(1)
+      unstored = set(missing)
     prep_dt = time.time() - t0
     logger.debug(f"[read:prepare] ready inputs={len(wanted)} header={header} prep_time={prep_dt:.2f}s")
     if df is None:
-      self._cached_prepare = (t0, wanted, header)
-    return (t0, wanted, header)
+      self._cached_prepare = (t0, wanted, header, unstored)
+    return (t0, wanted, header, unstored)
 
   def _detect_parquet_col(self, header):
     """Return the molecule column name actually used in stored Parquet files.
@@ -621,44 +623,73 @@ class IsauraReader:
     except Exception:
       return header
 
-  def _make_read_source(self, wanted, header, batch_size=10000, ordered=True):
-    """Choose a read strategy and return (mode, payload).
+  def _open_source(self, wanted, fetch, header, batch_size, ordered, progress, found):
+    """Rows for `wanted`, looking up only `fetch` (C3); every found molecule is added to `found`.
 
-    Three strategies based on query size and output width:
-    - "wide": Parquet streaming for models with 100+ output columns.
-    - "stream": Parquet streaming for large queries (>= STREAM_PARQUET_THRESHOLD).
-    - "duckdb": DuckDB batched query for smaller queries.
-
-    Returns:
-        Tuple of (mode_string, source_or_prefix).
+    ordered=True: one row per input, in input order, repeats repeated, first stored copy wins,
+    blank rows for misses. ordered=False: found rows only, any order (pull).
+    Strategy: "wide" streams chunk files; "stream" for >= STREAM_PARQUET_THRESHOLD inputs; else DuckDB.
     """
-    n = len(wanted)
-
-    def _rename(batches, src, dst):
-      for chunk in batches:
-        if src in chunk.columns:
-          chunk = chunk.rename(columns={src: dst})
-        yield chunk
-
+    prefix = hive_prefix(self.base) + "/"
     if self.wide_model:
-      # Wide models stream chunk files; read_batched/read handle ordering
-      # (ordered → concat+reorder; unordered pull → straight passthrough).
-      prefix = hive_prefix(self.base) + "/"
-      logger.debug(f"[read] wide streaming n={n} ordered={ordered} bucket={self.bucket}")
-      return "wide", prefix
-    if n >= STREAM_PARQUET_THRESHOLD:
-      prefix = hive_prefix(self.base) + "/"
-      logger.debug(f"[read] streaming n={n} bucket={self.bucket}")
-      return "stream", prefix
-    files = list_parquet_keys(self.store, self.bucket, self.base)
-    parquet_col = self._detect_parquet_col(header)
-    logger.debug(f"[read] duckdb n={n} bucket={self.bucket}")
-    raw = query_batched(
-      self.duck.con, parquet_col, wanted, files, batch_size=batch_size, tmpdir=self.tmpdir, preserve_order=ordered
-    )
-    if parquet_col == header:
-      return "duckdb", raw
-    return "duckdb", _rename(raw, parquet_col, header)
+      wbs = self._wide_batch_size()
+      logger.debug(f"[read] wide streaming n={len(wanted)} ordered={ordered} bucket={self.bucket}")
+      raw = _track_found(stream_parquet_filtered(
+        self.store, self.bucket, prefix, fetch, header=header, batch_size=wbs, progress=progress,
+        locations=self._wide_locations(fetch), **self._wide_stream_kwargs(),
+      ), header, found)
+      return self._reorder_external(wanted, header, raw, wbs) if ordered else raw
+    if len(wanted) >= STREAM_PARQUET_THRESHOLD:
+      logger.debug(f"[read] streaming n={len(wanted)} bucket={self.bucket}")
+      if ordered:
+        return stream_parquet_filtered_ordered(
+          self.store, self.bucket, prefix, wanted, header=header, batch_size=batch_size,
+          progress=progress, fetch=fetch, found=found,
+        )
+      return _track_found(stream_parquet_filtered(
+        self.store, self.bucket, prefix, fetch, header=header, batch_size=batch_size, progress=progress,
+      ), header, found)
+    logger.debug(f"[read] duckdb n={len(wanted)} bucket={self.bucket}")
+    if fetch:
+      files = list_parquet_keys(self.store, self.bucket, self.base)
+      parquet_col = self._detect_parquet_col(header)
+      raw = query_batched(self.duck.con, parquet_col, fetch, files, batch_size=batch_size, tmpdir=self.tmpdir)
+      if parquet_col != header:
+        raw = _rename_col(raw, parquet_col, header)
+    else:
+      raw = iter(())
+    raw = _track_found(raw, header, found)
+    return self._reorder_batched(wanted, header, raw, batch_size) if ordered else raw
+
+  def _stored_columns(self, header):
+    """Column names of the stored chunks (one footer read), molecule column named `header`."""
+    if not hasattr(self, "_cached_columns"):
+      cols = [header]
+      try:
+        key = next(
+          (o for o in self.store.list_keys(self.bucket, hive_prefix(self.base) + "/")
+           if o["Key"].endswith(".parquet") and "/chunk_" in o["Key"]), None,
+        )
+        if key is not None:
+          f = _S3RangeFile(self.store.client, self.bucket, key["Key"], size=key["Size"])
+          names = pq.ParquetFile(f).schema_arrow.names
+          mol = next((c for c in [header] + INPUT_C if c in names), None)
+          if mol is not None:
+            cols = [header if c == mol else c for c in names]
+      except Exception as e:
+        logger.debug(f"[read] could not read stored columns: {e}")
+      self._cached_columns = cols
+    return self._cached_columns
+
+  def _warn_not_found(self, fetch, found):
+    """C3: molecules the Bloom filter claims but no stored row holds are reported once."""
+    lost = [v for v in fetch if v not in found]
+    if lost:
+      ex = ", ".join(lost[:5]) + (", ..." if len(lost) > 5 else "")
+      logger.warning(
+        f"{len(lost)} molecules are marked as stored for {self.pref} in {self.bucket} but have no stored row; "
+        f"they come back blank: {ex}"
+      )
 
   def _wide_stream_kwargs(self):
     """Auto-scaled download/decode knobs for the wide-model streaming path.
@@ -783,48 +814,23 @@ class IsauraReader:
     return locs
 
   def _reorder(self, wanted, header, result_df):
-    """Reorder result_df rows to match the order of wanted inputs.
-
-    Rows missing from the result are included as None-filled placeholders
-    so the output always has exactly len(wanted) rows.
-
-    Args:
-        wanted: Original ordered list of input values.
-        header: Column name used to match rows.
-        result_df: Unordered DataFrame of retrieved rows.
-
-    Returns:
-        DataFrame aligned to the wanted order.
-    """
-    import numpy as np
-
+    """One row per input in `wanted` order: the first stored copy, or a blank row for a miss."""
+    if result_df.empty and list(result_df.columns) in ([], [header]):
+      return pd.DataFrame({header: list(wanted)})
+    cols = list(result_df.columns)
     keys = result_df[header].astype(str).str.strip()
-    lookup = {}
-    for i, k in enumerate(keys):
-      if k not in lookup:
-        lookup[k] = i
-    n = len(wanted)
-    idx = np.empty(n, dtype=np.intp)
-    missing_mask = np.zeros(n, dtype=bool)
-    for i, inp in enumerate(wanted):
-      k = str(inp).strip()
-      pos = lookup.get(k, -1)
-      if pos >= 0:
-        idx[i] = pos
-      else:
-        idx[i] = 0
-        missing_mask[i] = True
-    matched = int(n - missing_mask.sum())
-    out = result_df.iloc[idx].reset_index(drop=True)
-    if missing_mask.any():
-      out.loc[missing_mask] = None
-      out.loc[missing_mask, header] = [str(wanted[i]).strip() for i in range(n) if missing_mask[i]]
-    logger.info(f"[reorder] wanted={n} matched={matched} missing={n - matched}")
-    return out
+    first = ~keys.duplicated()
+    out = result_df[first.to_numpy()].set_axis(keys[first].to_numpy(), axis=0).reindex(list(wanted))
+    out = out.reset_index(drop=True)
+    out[header] = list(wanted)
+    return out[cols]
 
-  def _reorder_batched(self, wanted, header, result_df, batch_size=10000):
-    """Reorder result_df to match wanted, then yield it in batch_size chunks."""
-    ordered = self._reorder(wanted, header, result_df)
+  def _reorder_batched(self, wanted, header, source_iter, batch_size=10000):
+    """Collect found rows, reorder them to `wanted`, then yield batch_size chunks."""
+    parts = [c for c in source_iter if c is not None and len(c)]
+    found = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=[header])
+    del parts
+    ordered = self._reorder(wanted, header, found)
     for start in range(0, len(ordered), batch_size):
       yield ordered.iloc[start : start + batch_size].copy()
 
@@ -923,7 +929,7 @@ class IsauraReader:
       )
 
       # --- Pass B: gather one bucket at a time, in input order ---
-      cols = [c for c in (locked_schema.names if locked_schema is not None else [header]) if c != "__order"]
+      cols = [c for c in (locked_schema.names if locked_schema is not None else self._stored_columns(header)) if c != "__order"]
       for b in range(n_buckets):
         lo = b * span
         hi = min((b + 1) * span, n)
@@ -957,12 +963,27 @@ class IsauraReader:
     finally:
       shutil.rmtree(spill, ignore_errors=True)
 
+  def _rows(self, wanted, unstored, header, batch_size, ordered, progress):
+    """Yield result frames for `wanted` (see _open_source) and warn about claimed-but-missing rows."""
+    fetch = [v for v in dict.fromkeys(wanted) if v not in unstored]
+    found = set()
+    source = self._open_source(wanted, fetch, header, batch_size, ordered, progress, found)
+    try:
+      for chunk in source:
+        if ordered and list(chunk.columns) == [header]:
+          chunk = chunk.reindex(columns=self._stored_columns(header))
+        yield chunk
+    finally:
+      close = getattr(source, "close", None)
+      if close is not None:
+        close()
+    self._warn_not_found(fetch, found)
+
   def read(self, output_csv=None, df=None):
     """Retrieve stored outputs and return them as a DataFrame (or write to CSV).
 
-    Validates inputs, picks the right read strategy, streams results, and
-    optionally writes them to output_csv. Returns an empty DataFrame if
-    output_csv is set (results are on disk) or if no inputs were found.
+    C3/C4: one row per non-blank input, in input order, repeats repeated; molecules that are
+    not stored come back as blank rows (input filled) with one warning.
 
     Args:
         output_csv: Optional path to write results to. If set, returns empty DataFrame.
@@ -971,47 +992,16 @@ class IsauraReader:
     Returns:
         DataFrame of results, or empty DataFrame if written to output_csv.
     """
-    t0, wanted, header = self._prepare_read(df=df)
+    t0, wanted, header, unstored = self._prepare_read(df=df)
     if not wanted:
       logger.debug("[read] no inputs — returning empty frame")
       return pd.DataFrame()
     try:
       total_rows = 0
       n_chunks = 0
-      mode, payload = self._make_read_source(wanted, header, ordered=True)
       with ReadProgress(total_inputs=len(wanted), console=logger.console, description=f"Reading [bold]{self.model_id}[/bold] → [bold]{self.bucket}[/bold]") as progress:
-        if mode == "wide":
-          # Memory-bounded external sort yields rows already in input order.
-          wbs = self._wide_batch_size()
-          source = self._reorder_external(
-            wanted,
-            header,
-            stream_parquet_filtered(
-              self.store,
-              self.bucket,
-              payload,
-              wanted,
-              header=header,
-              batch_size=wbs,
-              progress=progress,
-              locations=self._wide_locations(wanted),
-              **self._wide_stream_kwargs(),
-            ),
-            wbs,
-          )
-        elif mode == "stream":
-          source = stream_parquet_filtered_ordered(
-            self.store,
-            self.bucket,
-            payload,
-            wanted,
-            header=header,
-            progress=progress,
-          )
-        else:
-          source = payload
         parts = []
-        for chunk in source:
+        for chunk in self._rows(wanted, unstored, header, 10000, True, progress):
           n_chunks += 1
           parts.append(chunk)
           total_rows += len(chunk)
@@ -1051,18 +1041,14 @@ class IsauraReader:
         batch_size: Number of rows per yielded DataFrame.
         output_csv: Optional path to write all results to as they are streamed.
         df: Optional DataFrame of inputs to use instead of input_csv.
-        ordered: When True (default), rows are emitted in the same order as the
-            wanted inputs, with None-filled placeholders for misses. When False,
-            rows are streamed straight from the parquet files without buffering
-            or reordering — bounded memory, found rows only. Callers that don't
-            care about row order (e.g. pull, which re-indexes by molecule) should
-            pass ordered=False to avoid materializing the full result set, which
-            OOMs for wide models (output dimension >= 100) over large inputs.
+        ordered: True (default): the read() contract, one row per input in input order, blank
+            rows for misses. False: only found rows, in any order, no padding (pull); bounded
+            memory, which matters for wide models (output dimension >= 100) over large inputs.
 
     Yields:
         DataFrames of matching rows in batch_size chunks.
     """
-    t0, wanted, header = self._prepare_read(df=df)
+    t0, wanted, header, unstored = self._prepare_read(df=df)
     if not wanted:
       logger.info("[read_batched] no inputs — returning")
       return
@@ -1071,72 +1057,13 @@ class IsauraReader:
     sink = None
     source = None
     try:
-      mode, payload = self._make_read_source(wanted, header, batch_size=batch_size, ordered=ordered)
       with ReadProgress(
         total_inputs=len(wanted),
         console=logger.console,
         description=f"Reading [bold]{self.model_id}[/bold] → [bold]{self.bucket}[/bold]",
         writing_description=(f"Writing [bold]{self.model_id}[/bold] → [bold]{output_csv}[/bold]" if output_csv else None),
       ) as progress:
-        if mode == "wide":
-          # Wide path gets the auto-scaled batch size + download/decode knobs;
-          # narrow paths below keep the caller's batch_size and stream defaults.
-          wbs = self._wide_batch_size()
-          if ordered:
-            # Memory-bounded external sort: scatter found rows to on-disk
-            # buckets keyed by input position, then gather in order. Replaces
-            # the concat + full-frame _reorder that OOMs on wide models.
-            source = self._reorder_external(
-              wanted,
-              header,
-              stream_parquet_filtered(
-                self.store,
-                self.bucket,
-                payload,
-                wanted,
-                header=header,
-                batch_size=wbs,
-                progress=progress,
-                locations=self._wide_locations(wanted),
-                **self._wide_stream_kwargs(),
-              ),
-              wbs,
-            )
-          else:
-            source = stream_parquet_filtered(
-              self.store,
-              self.bucket,
-              payload,
-              wanted,
-              header=header,
-              batch_size=wbs,
-              progress=progress,
-              locations=self._wide_locations(wanted),
-              **self._wide_stream_kwargs(),
-            )
-        elif mode == "stream":
-          if ordered:
-            source = stream_parquet_filtered_ordered(
-              self.store,
-              self.bucket,
-              payload,
-              wanted,
-              header=header,
-              batch_size=batch_size,
-              progress=progress,
-            )
-          else:
-            source = stream_parquet_filtered(
-              self.store,
-              self.bucket,
-              payload,
-              wanted,
-              header=header,
-              batch_size=batch_size,
-              progress=progress,
-            )
-        else:
-          source = payload
+        source = self._rows(wanted, unstored, header, batch_size, ordered, progress)
         if output_csv:
           logger.debug(f"[read_batched] streaming csv to {output_csv}")
           sink = StreamingCsvSink(output_csv)
@@ -1166,6 +1093,26 @@ class IsauraReader:
       f"[read_batched] done model={self.pref} inputs={len(wanted)} matched={total_rows} "
       f"chunks={n_chunks} elapsed={elapsed:.2f}s rate={rate:.1f}/s rss={rss_mb():.0f}MB"
     )
+
+
+def _track_found(source, header, found):
+  """Pass frames through, adding each frame's molecules to `found`; closes `source` when done."""
+  try:
+    for chunk in source:
+      if chunk is not None and len(chunk):
+        found.update(chunk[header].astype(str).str.strip())
+      yield chunk
+  finally:
+    close = getattr(source, "close", None)
+    if close is not None:
+      close()
+
+
+def _rename_col(batches, src, dst):
+  for chunk in batches:
+    if src in chunk.columns:
+      chunk = chunk.rename(columns={src: dst})
+    yield chunk
 
 
 class IsauraCopy(_BaseTransfer):
@@ -1499,11 +1446,12 @@ class IsauraPull(_BaseTransfer):
         wanted, _ = r._wanted()
       console.print(f"[green]✓[/green] {len(wanted):,} inputs loaded from {input_name}")
       with console.status("Checking cloud index...", spinner="dots"):
-        r._prepare_read()
-      console.print(f"[green]✓[/green] All {len(wanted):,} found in cloud index")
+        _, _, _, unstored = r._prepare_read(missing_note="they are skipped")  # C4: skip, do not exit
+      stored = set(wanted) - unstored
+      console.print(f"[green]✓[/green] {len(stored):,} of {len(set(wanted)):,} found in cloud index")
       fetch_t0 = time.time()
       added, _ = self._pull_batched(r.read_batched(ordered=False))
-      already = len(set(wanted)) - added  # C11: count this run's molecules, not the local total
+      already = len(stored) - added  # C11: count this run's molecules, not the local total
       already_str = f", {already:,} already local" if already > 0 else ""
       console.print(f"[green]✓[/green] {added:,} molecules added locally{already_str} ({time.time() - fetch_t0:.1f}s)")
     console.print(f"[green]✓[/green] [bold]{self.model_id}/{self.model_version}[/bold] pulled [bold]{added:,}[/bold] new molecules from [bold]{self.bucket}[/bold] in {time.time() - t0:.1f}s")

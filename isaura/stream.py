@@ -1,4 +1,5 @@
 import os
+import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 
@@ -35,6 +36,22 @@ def _safe_decode_rows(pf, target_bytes=WIDE_READ_TARGET_BYTES, floor=256, ceil=1
   rows = rg.num_rows or 1
   bytes_per_row = max(1, rg.total_byte_size // rows)
   return max(floor, min(ceil, int(target_bytes // bytes_per_row)))
+
+
+DOWNLOAD_RETRIES = 3  # C3: retries per chunk file before the read fails
+DOWNLOAD_BACKOFF = 0.5  # seconds, doubled per retry
+
+
+def _download_with_retry(store, bucket, key, local):
+  """Download one chunk file, retrying DOWNLOAD_RETRIES times with backoff; then raise."""
+  for attempt in range(DOWNLOAD_RETRIES + 1):
+    try:
+      return store.download_file(bucket, key, local)
+    except Exception as e:
+      if attempt == DOWNLOAD_RETRIES:
+        raise RuntimeError(f"[stream] download of {key} failed after {attempt + 1} attempts: {e}") from e
+      logger.warning(f"[stream] download of {key} failed ({e}); retrying")
+      time.sleep(DOWNLOAD_BACKOFF * (2 ** attempt))
 
 
 def _chunk_idx_of(key):
@@ -177,7 +194,7 @@ def stream_parquet_filtered(
         si = next_submit
         skey = keys[si]
         slocal = os.path.join(tmpdir, f"s_{si}.parquet")
-        fut = executor.submit(store.download_file, bucket, skey, slocal)
+        fut = executor.submit(_download_with_retry, store, bucket, skey, slocal)
         inflight.append((si, skey, slocal, fut))
         next_submit += 1
 
@@ -194,14 +211,13 @@ def stream_parquet_filtered(
         progress.update(stage="scanning file", files_done=ki, files_total=len(keys), unresolved=remaining)
 
       try:
-        fut.result()
-      except Exception as e:
-        logger.warning(f"[stream] skip {key}: {e}")
+        fut.result()  # C3: a chunk that keeps failing fails the read instead of being skipped
+      except Exception:
         try:
           os.remove(local)
         except Exception:
           pass
-        continue
+        raise
 
       try:
         pf = pq.ParquetFile(local)
@@ -321,7 +337,7 @@ def stream_parquet_filtered(
           progress.update(stage="advancing", files_done=ki + 1, files_total=len(keys), unresolved=remaining)
         del pf
       except Exception as e:
-        logger.warning(f"[stream] error reading {key}: {e}")
+        raise RuntimeError(f"[stream] error reading {key}: {e}") from e
       finally:
         try:
           os.remove(local)
@@ -352,6 +368,8 @@ def stream_parquet_filtered_ordered(
   header="input",
   batch_size=10000,
   progress=None,
+  fetch=None,
+  found=None,
 ):
   """Stream matching rows from MinIO in the same order as the wanted input list.
 
@@ -368,6 +386,8 @@ def stream_parquet_filtered_ordered(
       header: Column name identifying each molecule (default "input").
       batch_size: Maximum rows per yielded DataFrame.
       progress: Optional ReadProgress instance for live progress updates.
+      fetch: Molecules to look up (default all of wanted); the rest are emitted blank without a lookup.
+      found: Optional set, filled with every molecule found.
 
   Yields:
       DataFrames of rows aligned to the wanted order, with None rows for misses.
@@ -376,7 +396,7 @@ def stream_parquet_filtered_ordered(
   if not wanted_list:
     return
 
-  unresolved = set(wanted_list)
+  unresolved = set(wanted_list) if fetch is None else set(wanted_list) & {str(v).strip() for v in fetch}
   resolved = {}
   schema_cols = None
   next_idx = 0
@@ -425,7 +445,7 @@ def stream_parquet_filtered_ordered(
     header=header,
     batch_size=batch_size,
     progress=progress,
-  )
+  ) if unresolved else iter(())
   try:
     for chunk in source:
       if chunk is None or chunk.empty:
@@ -437,6 +457,8 @@ def stream_parquet_filtered_ordered(
         if key and key not in resolved:
           resolved[key] = row
           unresolved.discard(key)
+          if found is not None:
+            found.add(key)
       for ready in flush_ready():
         yield ready
       if not unresolved:
@@ -446,7 +468,6 @@ def stream_parquet_filtered_ordered(
     if close is not None:
       close()
 
-  unresolved_before_fill = len(unresolved)
   unresolved.clear()
   if next_idx < len(wanted_list):
     tail = []
@@ -458,5 +479,3 @@ def stream_parquet_filtered_ordered(
         tail = []
     if tail:
       yield make_frame(tail)
-    if unresolved_before_fill:
-      logger.warning(f"[stream-ordered] missing={unresolved_before_fill} rows; emitted blank placeholders")

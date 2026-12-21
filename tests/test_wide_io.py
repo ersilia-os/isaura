@@ -1521,8 +1521,8 @@ def _fake_reader(monkeypatch, tmp_path):
 def test_reader_prepare_read_uses_each_df(monkeypatch, tmp_path):
   # Issue #29: a reader reused across read(df=...) calls must resolve each df, not the first.
   reader = _fake_reader(monkeypatch, tmp_path)
-  _, first, _ = reader._prepare_read(df=pd.DataFrame({"input": ["a", "b"]}))
-  _, second, _ = reader._prepare_read(df=pd.DataFrame({"input": ["x", "y", "z"]}))
+  _, first, _, _ = reader._prepare_read(df=pd.DataFrame({"input": ["a", "b"]}))
+  _, second, _, _ = reader._prepare_read(df=pd.DataFrame({"input": ["x", "y", "z"]}))
   assert first == ["a", "b"]
   assert second == ["x", "y", "z"]
 
@@ -1530,13 +1530,13 @@ def test_reader_prepare_read_uses_each_df(monkeypatch, tmp_path):
 def test_reader_prepare_read_caches_input_csv(monkeypatch, tmp_path):
   # pull calls _prepare_read() before read_batched(); the input_csv path stays cached.
   reader = _fake_reader(monkeypatch, tmp_path)
-  _, a, _ = reader._prepare_read()
-  _, b, _ = reader._prepare_read()
+  _, a, _, _ = reader._prepare_read()
+  _, b, _, _ = reader._prepare_read()
   assert a == ["c1", "c2"]
   assert a is b
-  _, c, _ = reader._prepare_read(df=pd.DataFrame({"input": ["x"]}))
+  _, c, _, _ = reader._prepare_read(df=pd.DataFrame({"input": ["x"]}))
   assert c == ["x"]
-  _, d, _ = reader._prepare_read()
+  _, d, _, _ = reader._prepare_read()
   assert d is a  # a df call does not overwrite the input_csv cache
 
 
@@ -1751,3 +1751,13 @@ def test_c14_streaming_csv_sink_quotes_values_that_need_it(tmp_path):
     sink.write_df(second)
   back = pd.read_csv(out)
   pd.testing.assert_frame_equal(back, pd.concat([first, second], ignore_index=True))
+
+
+def test_c3_reorder_takes_first_stored_copy_and_pads_misses(monkeypatch):
+  reader = _make_wide_reader(monkeypatch)
+  found = pd.DataFrame({"input": ["b", "a", "b"], "x": pd.array([2, 1, 9], dtype="int32")})
+  out = reader._reorder(["a", "b", "zz", "b"], "input", found)
+  assert list(out["input"]) == ["a", "b", "zz", "b"]
+  assert list(out["x"].iloc[[0, 1, 3]]) == [1, 2, 2] and pd.isna(out["x"].iloc[2])
+  assert list(reader._reorder(["a"], "input", found.iloc[[1]])["x"]) == [1]
+  assert reader._reorder(["a"], "input", found.iloc[[1]])["x"].dtype == "int32"  # no miss, no upcast

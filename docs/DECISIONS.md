@@ -151,14 +151,14 @@ dropped and reported as "duplicates skipped" (the cause of the eos3mk2/eos9ym3 h
 Empty input cells are stored as the text `"nan"`. **Change:** fail on a missing column, drop empty
 inputs, report blanks separately from duplicates. Behaviour change: yes.
 
-**C3. Reads hide missing rows.** *Proposed.* When the Bloom filter says a molecule is stored but no row
+**C3. Reads hide missing rows.** *Done* (December 2026: every read path returns one row per input in input order, first stored copy wins, a molecule the Bloom filter claims without a row is padded and reported; a chunk download is retried 3 times then fails the read; read_batched(ordered=False) yields found rows only; tests test_c3_molecule_in_bloom_without_row_is_padded_and_reported, test_c3_duplicate_stored_row_returns_one_row_per_input, test_c3_failed_chunk_download_is_retried_then_fails_the_read, test_c3_reorder_takes_first_stored_copy_and_pads_misses). When the Bloom filter says a molecule is stored but no row
 exists, the narrow DuckDB path returns fewer rows, the other paths return blank rows, and none
 reports it. A chunk that fails to download is skipped with a warning
 ([stream.py:196](../isaura/stream.py#L196)), so its molecules come back blank and the command
 succeeds. **Change:** one contract for all read paths: one row per input, misses counted and
 reported; a failed download retries then fails. Behaviour change: yes.
 
-**C4. A read with any unstored molecule exits.** *Decided: change* (December 2026) to blank rows plus a warning. Exact mode stops with "inputs not indexed"
+**C4. A read with any unstored molecule exits.** *Done* (December 2026: unstored molecules come back as blank rows with one warning (count and up to 5 examples) and are not looked up; pull skips them with a warning; tests test_c4_unstored_molecules_read_as_blank_rows_with_one_warning, test_c4_pull_skips_unstored_molecules). Exact mode stops with "inputs not indexed"
 ([manage.py:584](../isaura/manage.py#L584)). The earlier plan said blank rows. Decide which is the
 contract. ersilia filters with `IsauraChecker` first, so it is not affected. The read returns a blank row
 for each unstored molecule and warns with the count, matching C3.
