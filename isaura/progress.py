@@ -1,4 +1,5 @@
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.csv as pa_csv
 from rich.console import Console
 from rich.progress import (
@@ -9,6 +10,28 @@ from rich.progress import (
 from rich.table import Table
 
 from isaura.utils import rss_mb
+
+
+_CSV_SPECIAL = r'[,"\r\n]'
+
+
+def _csv_name(name):
+  """Quote a header name only if it contains a comma, quote or newline."""
+  name = str(name)
+  return '"' + name.replace('"', '""') + '"' if any(ch in name for ch in ',"\r\n') else name
+
+
+def _needs_quoting(table):
+  """True if any text value contains a comma, quote or newline (C14)."""
+  for col in table.columns:
+    t = col.type
+    if pa.types.is_dictionary(t):
+      col, t = pc.cast(col, t.value_type), t.value_type
+    if (pa.types.is_string(t) or pa.types.is_large_string(t)) and pc.any(
+      pc.match_substring_regex(col, _CSV_SPECIAL)
+    ).as_py():
+      return True
+  return False
 
 
 class StreamingCsvSink:
@@ -45,8 +68,10 @@ class StreamingCsvSink:
       return
     # Header written by hand: pyarrow < 22 always quotes it and lacks the quoting_header option.
     if not self._header_written:
-      self._fp.write((",".join(table.column_names) + "\n").encode("utf-8"))
-    opts = pa_csv.WriteOptions(include_header=False, quoting_style="none")
+      self._fp.write((",".join(_csv_name(n) for n in table.column_names) + "\n").encode("utf-8"))
+    # "needed" quotes every text value, so use it only for batches whose values require it.
+    style = "needed" if _needs_quoting(table) else "none"
+    opts = pa_csv.WriteOptions(include_header=False, quoting_style=style)
     pa_csv.write_csv(table, self._fp, write_options=opts)
     self.rows_written += table.num_rows
     self._header_written = True

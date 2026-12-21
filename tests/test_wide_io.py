@@ -1738,3 +1738,16 @@ def test_c2_sink_writer_drops_empty_inputs(tmp_path, monkeypatch):
   df = pd.DataFrame({"key": ["a", "b", "c"], "input": [None, "CN", float("nan")], "v": [1.0, 2.0, 3.0]})
   t = _sink_roundtrip(tmp_path, df)
   assert t.column("input").to_pylist() == ["CN"]
+
+
+def test_c14_streaming_csv_sink_quotes_values_that_need_it(tmp_path):
+  from isaura.progress import StreamingCsvSink
+
+  out = tmp_path / "out.csv"
+  first = pd.DataFrame({"input": ["CC", "C,C"], "a,b": ['say "hi"', "line\nbreak"], "x": [1.5, 2.0]})
+  second = pd.DataFrame({"input": ["CCO"], "a,b": ["plain"], "x": [3.0]})
+  with StreamingCsvSink(str(out)) as sink:
+    sink.write_df(first)
+    sink.write_df(second)
+  back = pd.read_csv(out)
+  pd.testing.assert_frame_equal(back, pd.concat([first, second], ignore_index=True))

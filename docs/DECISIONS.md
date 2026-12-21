@@ -209,7 +209,7 @@ Rich markup ([logging.py:38](../isaura/logging.py#L38)): `[stream]`, `[dtype]` a
 `[nH]` disappear (checked: `c1cc[nH]c1` prints as `c1ccc1`), and a message containing `[/` is lost.
 **Change:** `markup=False`.
 
-**C14. `isaura read -o` crashes on values with commas or quotes.** *Proposed.* The CSV writer uses
+**C14. `isaura read -o` crashes on values with commas or quotes.** *Done* (December 2026: values and header names are quoted only when they contain a comma, quote or newline; tests test_c14_streaming_csv_sink_quotes_values_that_need_it). The CSV writer uses
 `quoting_style="none"` ([progress.py](../isaura/progress.py)). **Change:** quote when needed.
 
 **C15. `persist -o DIR` crashes** after downloading every model in the project, not just the one asked
