@@ -353,10 +353,9 @@ class IsauraWriter:
           self.schema_cols = list(chunk.columns)
           logger.debug(f"writer schema: {self.schema_cols[:10]}")
           self._apply_column_types()
-        if "input" in chunk.columns:
-          inputs = chunk["input"].astype(str).str.strip()
-        elif "smiles" in chunk.columns:
-          inputs = chunk["smiles"].astype(str).str.strip()
+        col = "input" if "input" in chunk.columns else ("smiles" if "smiles" in chunk.columns else None)
+        if col:
+          inputs = chunk[col].astype(str).str.strip()
         else:
           inputs = pd.Series([""] * len(chunk), index=chunk.index, dtype="object")
         non_blank = inputs != ""
@@ -370,6 +369,8 @@ class IsauraWriter:
         # as new; keep only the first (avoids dup rows + wide UNIQUE(key) index crash).
         not_seen &= ~inputs.duplicated(keep="first")
         new_df = chunk.loc[not_seen]
+        if col:  # C1: store the stripped molecule, the same value the Bloom filter holds
+          new_df = new_df.assign(**{col: inputs.loc[not_seen]})
         added = len(new_df)
         total += added
         dupes += len(chunk) - added

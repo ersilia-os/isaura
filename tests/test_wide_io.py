@@ -1724,3 +1724,10 @@ def test_c13_log_messages_keep_square_brackets():
   out = buf.getvalue()
   assert "[stream] c1cc[nH]c1" in out
   assert "closing [/ tag" in out
+
+
+def test_c1_sink_writer_stores_stripped_input(tmp_path, monkeypatch):
+  _no_run_columns(monkeypatch)
+  df = pd.DataFrame({"key": ["a", "b"], "input": [" CCO ", "CN"], "v": [1.0, 2.0]})
+  t = _sink_roundtrip(tmp_path, df)
+  assert t.column("input").to_pylist() == ["CCO", "CN"]

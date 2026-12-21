@@ -141,7 +141,7 @@ local store. **Change:** bind to `127.0.0.1`; rename the container from `minio` 
 
 ## 3. Wrong results and silent data loss
 
-**C1. Spaces around a molecule break reads.** *Proposed.* Writers strip spaces before the Bloom check
+**C1. Spaces around a molecule break reads.** *Done* (December 2026: write and pull/copy store the stripped molecule; tests test_c1_padded_input_is_stored_stripped_and_readable, test_c1_sink_writer_stores_stripped_input). Writers strip spaces before the Bloom check
 but store the original value ([manage.py:353](../isaura/manage.py#L353),
 [base.py:1311](../isaura/base.py#L1311)). A read of the clean molecule passes the Bloom check and
 finds no row. **Change:** store the stripped value. Behaviour change: only for padded inputs.

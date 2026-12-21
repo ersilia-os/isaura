@@ -1350,10 +1350,9 @@ class _SinkWriter:
         # pull/copy re-write already-stored rows: keep source types exactly, heal only
         # numeric-as-text losslessly; the run_columns contract is for new ingestions only.
         self.chunk_state.column_types = resolve_copy_types(self.model_id, df)
-      if "input" in df.columns:
-        inputs = df["input"].astype(str).str.strip()
-      elif "smiles" in df.columns:
-        inputs = df["smiles"].astype(str).str.strip()
+      col = "input" if "input" in df.columns else ("smiles" if "smiles" in df.columns else None)
+      if col:
+        inputs = df[col].astype(str).str.strip()
       else:
         inputs = pd.Series([""] * len(df), index=df.index, dtype="object")
       non_blank = inputs != ""
@@ -1365,6 +1364,8 @@ class _SinkWriter:
       skipped_blank = int((~non_blank).sum())
       skipped_seen = int(non_blank.sum() - not_seen.sum())
       new_df = df.loc[not_seen]
+      if col:  # C1: store the stripped molecule, the same value the Bloom filter holds
+        new_df = new_df.assign(**{col: inputs.loc[not_seen]})
       added = len(new_df)
       self.last_added_inputs = []
       if added == 0:

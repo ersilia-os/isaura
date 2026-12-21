@@ -444,3 +444,15 @@ def test_p3_writer_raises_when_access_tags_fail_to_upload(project, monkeypatch):
   fail_uploads(monkeypatch, f"/{ACCESS_FILE}")
   with pytest.raises(RuntimeError, match="simulated"):
     write(NARROW, v, b, narrow_rows(range(3)))
+
+
+# --- Input handling (C1, C2) --------------------------------------------------------------------
+@pytest.mark.parametrize("model,rows", KINDS)
+def test_c1_padded_input_is_stored_stripped_and_readable(project, model, rows):
+  b, v = project["bucket"], project["version"]
+  df = rows(range(3))
+  df.loc[0, "input"] = f"  {mol(0)} "
+  write(model, v, b, df)
+  out = read(model, v, b, [mol(0)])
+  assert list(out["input"]) == [mol(0)]
+  assert out.iloc[0]["key"] == "key0000"  # the stored row, not a blank one
