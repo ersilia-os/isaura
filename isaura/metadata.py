@@ -18,7 +18,7 @@ from isaura.logging import logger
 
 def _github_get(mid, file):
   """Fetch a raw file from the Ersilia model GitHub repository."""
-  return requests.get(f"{GITHUB_CONTENT_URL}/{mid}/main/{file}")
+  return requests.get(f"{GITHUB_CONTENT_URL}/{mid}/main/{file}", timeout=(5, 30))
 
 
 def fetch_run_columns(model_id):
@@ -122,14 +122,23 @@ def fetch_schema_from_github(model_id):
 
   Returns:
       Normalised metadata dict from pick_meta().
+
+  Raises:
+      RuntimeError: neither file came back as HTTP 200 holding metadata (C6: never parse an error page).
   """
-  try:
-    r = _github_get(model_id, METADATA_JSON)
-    data = json.load(StringIO(r.text))
-  except Exception:
-    r = _github_get(model_id, METADATA_YML)
-    data = yaml.safe_load(StringIO(r.text))
-  return pick_meta(data)
+  codes = []
+  for name, parse in ((METADATA_JSON, json.loads), (METADATA_YML, yaml.safe_load)):
+    r = _github_get(model_id, name)
+    codes.append(f"{name}: HTTP {r.status_code}")
+    if r.status_code != 200:
+      continue
+    try:
+      data = parse(r.text)
+    except Exception:
+      continue
+    if isinstance(data, dict) and any(k in data for k in MKEYS):
+      return pick_meta(data)
+  raise RuntimeError(f"no usable metadata for {model_id} on GitHub ({', '.join(codes)})")
 
 
 def write_access_file(existed, data, access, dir):

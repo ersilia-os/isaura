@@ -169,7 +169,7 @@ molecules "not indexed" and calls `sys.exit`, which ersilia does not catch. **Ch
 bucket change rebuilds the filter, or ersilia uses one reader per bucket (fits K6: change ersilia).
 Also fixed by R1 (exceptions instead of exit).
 
-**C6. Wide or narrow is decided from live GitHub metadata.** *Proposed.* If GitHub is unreachable or
+**C6. Wide or narrow is decided from live GitHub metadata.** *Done* (December 2026: writes record output_dimension in catalog.json; reader, copy and pull take it from there, then GitHub, then one stored chunk footer, and use is_wide(); a GitHub fetch must return HTTP 200 metadata (timeout 5/30 s) or it raises, so a new model cannot be written without it; tests test_c6_catalog_records_output_dimension, test_c6_wide_layout_comes_from_catalog_when_github_fails, test_c6_layout_counted_from_stored_chunk_without_catalog_or_github, test_c6_new_model_write_fails_without_github_metadata, test_c6_fetch_schema_from_github_rejects_error_pages, test_c6_github_requests_have_a_timeout). If GitHub is unreachable or
 rate-limited, a 404 page is parsed as metadata ([metadata.py:117](../isaura/metadata.py#L117)) and a
 wide model is treated as narrow: written with 2 M-row chunks and `index.json`, read through DuckDB
 (out of memory). The reader also hardcodes `>= 100` instead of the configurable threshold.

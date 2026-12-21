@@ -668,18 +668,68 @@ def read_index_keys(store, bucket, base, tmpdir):
       pass
 
 
-def _catalog_entries(store, bucket, base, tmpdir):
-  """Entries recorded in {base}/catalog.json, or None if it can't be read."""
+def read_catalog(store, bucket, base, tmpdir):
+  """{base}/catalog.json as a dict, or None if it is absent or can't be read."""
   local = os.path.join(tmpdir, f"catalog_{uuid.uuid4().hex}.json")
   try:
     store.download_file(bucket, f"{base.strip('/')}/{CATALOG_FILE}", local)
     with open(local, encoding="utf-8") as f:
-      return int(json.load(f)["entries"])
+      cat = json.load(f)
+    return cat if isinstance(cat, dict) else None
   except Exception:
     return None
   finally:
     if os.path.exists(local):
       os.remove(local)
+
+
+def _catalog_entries(store, bucket, base, tmpdir):
+  """Entries recorded in {base}/catalog.json, or None if it can't be read."""
+  try:
+    return int(read_catalog(store, bucket, base, tmpdir)["entries"])
+  except Exception:
+    return None
+
+
+def stored_columns(store, bucket, base):
+  """Column names of one stored chunk, read from its footer only; None if there is no readable chunk."""
+  try:
+    obj = next(
+      (o for o in store.list_keys(bucket, f"{hive_prefix(base.strip('/'))}/")
+       if o["Key"].endswith(".parquet") and "/chunk_" in o["Key"]), None,
+    )
+    if obj is None:
+      return None
+    return list(pq.ParquetFile(_S3RangeFile(store.client, bucket, obj["Key"], size=obj["Size"])).schema_arrow.names)
+  except Exception as e:
+    logger.debug(f"[schema] could not read a chunk footer under {bucket}/{base}: {e}")
+    return None
+
+
+def resolve_output_dimension(store, bucket, base, tmpdir, github, required=False):
+  """C6: output dimension from catalog.json, else GitHub metadata (`github()`), else one stored chunk.
+
+  None when nothing gives it; with required=True a failed GitHub fetch then raises.
+  """
+  try:
+    return int((read_catalog(store, bucket, base, tmpdir) or {})["output_dimension"])
+  except Exception:
+    pass
+  err = None
+  try:
+    dim = output_dimension_from_metadata(github())
+  except Exception as e:
+    err, dim = e, None
+  if dim is None:
+    cols = stored_columns(store, bucket, base)
+    if cols:
+      dim = len([c for c in cols if c != "key" and c not in _INPUT_C])
+      logger.debug(f"[schema] output dimension {dim} counted from a stored chunk of {bucket}/{base}")
+  if dim is None and err is not None:
+    if required:
+      raise err
+    logger.warning(f"[schema] output dimension of {base} unknown ({err}); treating it as narrow")
+  return dim
 
 
 def read_complete_keys(store, bucket, base, tmpdir):
@@ -1322,6 +1372,7 @@ class _SinkWriter:
     self.tmpdir = os.path.join(tmpdir, f"sink_{uuid.uuid4().hex}")
     os.makedirs(self.tmpdir)
     self.max_rows = int(max_rows or MAX_ROWS)
+    self.output_dimension = output_dimension
     self.store.ensure_bucket(self.bucket)
     # W4: wide models track molecules via index.sqlite + bloom, not the JSON index — skip
     # loading/writing it (saves ~300 MB RAM on wide writes/pulls). Narrow keeps the JSON index.
@@ -1436,7 +1487,7 @@ class _SinkWriter:
       self._merge_access_records(access_records)
     entries = len(self.bi.index) if self.bi.index is not None else len(self.bi.sbf)
     chunks = len(self.chunk_state._list_chunks())
-    upload_catalog_json(self.store, self.bucket, self.base, entries, chunks, self.tmpdir)
+    upload_catalog_json(self.store, self.bucket, self.base, entries, chunks, self.tmpdir, self.output_dimension)
 
   def _merge_access_records(self, records):
     """Add these access tags to the bucket's per-model access.json; a molecule's new tag wins."""
@@ -1489,11 +1540,11 @@ def download_if_exists(store, bucket, key, local):
     raise
 
 
-def upload_catalog_json(store, bucket, base_prefix, entries, chunks, tmpdir):
-  """Write a catalog.json with entry and chunk counts to MinIO.
+def upload_catalog_json(store, bucket, base_prefix, entries, chunks, tmpdir, output_dimension=None):
+  """Write catalog.json (entries, chunks, output_dimension) to MinIO, keeping its other keys.
 
-  catalog.json is a small summary file used by the catalog and stats commands
-  to report model sizes without scanning all Parquet files.
+  catalog.json is a small summary file used by the catalog and stats commands to report model
+  sizes without scanning Parquet files; output_dimension fixes the wide/narrow layout (C6).
 
   Args:
       store: MinioStore used for the upload.
@@ -1502,15 +1553,19 @@ def upload_catalog_json(store, bucket, base_prefix, entries, chunks, tmpdir):
       entries: Total number of stored molecule entries.
       chunks: Total number of Parquet chunk files.
       tmpdir: Local directory to write the temporary JSON file.
+      output_dimension: Number of output columns; None keeps the stored value.
   """
-  cat = {"entries": int(entries), "chunks": int(chunks)}
+  cat = read_catalog(store, bucket, base_prefix, tmpdir) or {}
+  cat.update({"entries": int(entries), "chunks": int(chunks)})
+  if output_dimension is not None:
+    cat["output_dimension"] = int(output_dimension)
   local = os.path.join(tmpdir, f"catalog_{uuid.uuid4().hex}.json")
   try:
     with open(local, "w", encoding="utf-8") as f:
       json.dump(cat, f, separators=(",", ":"))
     key = f"{base_prefix.strip('/')}/{CATALOG_FILE}"
     store.upload_file(local, bucket, key)
-    logger.debug(f"[catalog] {CATALOG_FILE} -> {bucket}/{key} entries={entries} chunks={chunks}")
+    logger.debug(f"[catalog] {CATALOG_FILE} -> {bucket}/{key} {cat}")
   except Exception as e:
     logger.warning(f"catalog.json upload failed: {e}")
   finally:
@@ -1559,7 +1614,6 @@ class _BaseTransfer:
       self.tmpdir,
       bloom_filename=os.getenv("BLOOM_FILENAME", BLOOM_FILENAME),
     )
-    self._model_meta = None
     self._output_dimension = None
 
   def close(self):
@@ -1572,20 +1626,12 @@ class _BaseTransfer:
   def __exit__(self, et, ev, tb):
     self.close()
 
-  def _get_model_meta(self):
-    """Fetch and cache model schema metadata from GitHub. Returns {} on failure."""
-    if self._model_meta is None:
-      try:
-        self._model_meta = fetch_schema_from_github(self.model_id)
-      except Exception as e:
-        logger.warning(f"[schema] metadata fetch failed for {self.model_id}: {e}")
-        self._model_meta = {}
-    return self._model_meta
-
   def _get_output_dimension(self):
-    """Return the number of output columns for this model, cached after first call."""
+    """Output columns of this model (catalog.json, else GitHub, else a stored chunk), cached."""
     if self._output_dimension is None:
-      self._output_dimension = output_dimension_from_metadata(self._get_model_meta())
+      self._output_dimension = resolve_output_dimension(
+        self.store, self.bucket, self.tranches, self.tmpdir, lambda: fetch_schema_from_github(self.model_id)
+      )
     return self._output_dimension
 
   def _chunk_row_limit(self):

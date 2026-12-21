@@ -688,3 +688,72 @@ def test_c11_pulled_model_has_access_tags(project, monkeypatch, tmp_path, dst, a
     set_project_access(store, dst, "private")
   pull_from(monkeypatch, b, NARROW, v, dst, [mol(i) for i in range(4)], tmp_path)
   assert stored_access_tags(store, dst, NARROW, v) == {mol(i): access for i in range(4)}
+
+
+# --- Layout from the stored catalog (C6) --------------------------------------------------------
+def github_down(monkeypatch):
+  import isaura.metadata
+  from conftest import _Resp
+
+  monkeypatch.setattr(isaura.metadata, "_github_get", lambda mid, f: _Resp("404: Not Found", 404))
+
+
+def reader_for(model, v, b):
+  return IsauraReader(model_id=model, model_version=v, input_csv=None, approximate=False, bucket=b)
+
+
+def put_catalog(store, bucket, model, version, cat):
+  with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+    json.dump(cat, f)
+  store.upload_file(f.name, bucket, f"{get_base(model, version)}/{CATALOG_FILE}")
+  os.remove(f.name)
+
+
+def full_catalog(store, bucket, model, version):
+  with tempfile.TemporaryDirectory() as d:
+    local = os.path.join(d, CATALOG_FILE)
+    store.download_file(bucket, f"{get_base(model, version)}/{CATALOG_FILE}", local)
+    with open(local) as f:
+      return json.load(f)
+
+
+@pytest.mark.parametrize("model,rows,dim", [(NARROW, narrow_rows, 3), (WIDE, wide_rows, 120)], ids=["narrow", "wide"])
+def test_c6_catalog_records_output_dimension(project, model, rows, dim):
+  b, v, store = project["bucket"], project["version"], project["store"]
+  write(model, v, b, rows(range(5)))
+  assert full_catalog(store, b, model, v) == {"entries": 5, "chunks": 1, "output_dimension": dim}
+  with IsauraCopy(model_id=model, model_version=v, bucket=b) as c:
+    c.copy()
+  assert full_catalog(store, LOCAL_PUB, model, v)["output_dimension"] == dim
+
+
+def test_c6_wide_layout_comes_from_catalog_when_github_fails(project, monkeypatch):
+  b, v, store = project["bucket"], project["version"], project["store"]
+  write(WIDE, v, b, wide_rows(range(5)))
+  query = [mol(4), mol(1)]
+  before = read(WIDE, v, b, query)
+  github_down(monkeypatch)
+  with reader_for(WIDE, v, b) as r:
+    assert (r.output_dimension, r.wide_model) == (120, True)
+  pd.testing.assert_frame_equal(read(WIDE, v, b, query), before)
+  with IsauraCopy(model_id=WIDE, model_version=v, bucket=b) as c:
+    assert c._get_output_dimension() == 120
+  write(WIDE, v, b, wide_rows(range(5, 8)))  # a stored model is still writable
+  assert full_catalog(store, b, WIDE, v)["output_dimension"] == 120
+
+
+def test_c6_layout_counted_from_stored_chunk_without_catalog_or_github(project, monkeypatch):
+  b, v, store = project["bucket"], project["version"], project["store"]
+  write(WIDE, v, b, wide_rows(range(5)))
+  put_catalog(store, b, WIDE, v, {"entries": 5, "chunks": 1})  # a catalog written before C6
+  github_down(monkeypatch)
+  with reader_for(WIDE, v, b) as r:
+    assert (r.output_dimension, r.wide_model) == (120, True)
+
+
+def test_c6_new_model_write_fails_without_github_metadata(project, monkeypatch):
+  b, v, store = project["bucket"], project["version"], project["store"]
+  github_down(monkeypatch)
+  with pytest.raises(RuntimeError, match="no usable metadata.*HTTP 404"):
+    write(WIDE, v, b, wide_rows(range(3)))
+  assert list(store.list_keys(b, f"{get_base(WIDE, v)}/")) == []

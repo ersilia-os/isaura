@@ -11,7 +11,7 @@ from rich.progress import (
   TimeElapsedColumn,
   TimeRemainingColumn,
 )
-from isaura.base import _BaseTransfer, BloomIndex, TrancheState, LocationSink, PendingKeys, molecule_keys, bucket_access, download_if_exists, build_location_index, scan_chunk_locations, read_complete_keys, MinioStore, DuckDBMinio, _S3RangeFile, upload_catalog_json
+from isaura.base import _BaseTransfer, BloomIndex, TrancheState, LocationSink, PendingKeys, molecule_keys, bucket_access, download_if_exists, build_location_index, scan_chunk_locations, read_complete_keys, MinioStore, DuckDBMinio, _S3RangeFile, upload_catalog_json, read_catalog, resolve_output_dimension, stored_columns
 from isaura.helpers import (
   ACCESS_FILE,
   BLOOM_FILENAME,
@@ -40,7 +40,6 @@ from isaura.helpers import (
   resolve_write_types,
   logger,
   console,
-  output_dimension_from_metadata,
   rss_mb,
   avail_mem,
   fetch_schema_from_github,
@@ -191,13 +190,16 @@ class IsauraWriter:
     self.bucket = bucket
     self.base_prefix = get_base(self.model_id, model_version)
     self.access_key = get_acc_key(self.base_prefix)
-    self.model_meta = fetch_schema_from_github(self.model_id)
-    self.output_dimension = output_dimension_from_metadata(self.model_meta)
-    self.max_rows = int(chunk_row_limit(self.output_dimension))
     self.store = MinioStore(endpoint=endpoint, access=access_key, secret=secrete)
     self.store.require_bucket(self.bucket)
     self.tmpdir = make_temp("isaura_writter_")
     bind_temp_dirs(self, self.tmpdir)
+    # C6: a stored model keeps its recorded layout; a new one needs GitHub metadata (a failed fetch raises).
+    self.output_dimension = resolve_output_dimension(
+      self.store, self.bucket, self.base_prefix, self.tmpdir, lambda: fetch_schema_from_github(self.model_id),
+      required=True,
+    )
+    self.max_rows = int(chunk_row_limit(self.output_dimension))
     self.access = self._read_bucket_access()
     self.metadata_path = os.path.join(self.tmpdir, ACCESS_FILE)
     # W4: wide models track molecules via index.sqlite + bloom, not the JSON index — skip
@@ -387,7 +389,7 @@ class IsauraWriter:
       self._upload_metadata(new)
     entries = len(self.bi.index) if self.bi.index is not None else len(self.bi.sbf)
     chunks = len(self.chunk_state._list_chunks())
-    upload_catalog_json(self.store, self.bucket, self.base_prefix, entries, chunks, self.tmpdir)
+    upload_catalog_json(self.store, self.bucket, self.base_prefix, entries, chunks, self.tmpdir, self.output_dimension)
     actual_new = entries - old_entries
     actual_dupes = rows_in - blanks - actual_new
     dupes_str = f", [dim]{actual_dupes} duplicates skipped[/dim]" if actual_dupes else ""
@@ -478,13 +480,11 @@ class IsauraReader:
       bloom_filename=os.getenv("BLOOM_FILENAME", BLOOM_FILENAME),
       load_index=False,
     )
-    try:
-      self.model_meta = fetch_schema_from_github(self.model_id)
-    except Exception as e:
-      logger.warning(f"[read] metadata fetch failed for {self.model_id}: {e}")
-      self.model_meta = {}
-    self.output_dimension = output_dimension_from_metadata(self.model_meta)
-    self.wide_model = self.output_dimension is not None and self.output_dimension >= 100
+    # C6: layout from the stored catalog.json first, GitHub only as a fallback.
+    self.output_dimension = resolve_output_dimension(
+      self.store, self.bucket, self.base, self.tmpdir, lambda: fetch_schema_from_github(self.model_id)
+    )
+    self.wide_model = is_wide(self.output_dimension)
     logger.debug(
       f"reader init bucket={self.bucket} base={self.base} csv={self.input_csv} output_dim={self.output_dimension} wide={self.wide_model}"
     )
@@ -664,21 +664,9 @@ class IsauraReader:
   def _stored_columns(self, header):
     """Column names of the stored chunks (one footer read), molecule column named `header`."""
     if not hasattr(self, "_cached_columns"):
-      cols = [header]
-      try:
-        key = next(
-          (o for o in self.store.list_keys(self.bucket, hive_prefix(self.base) + "/")
-           if o["Key"].endswith(".parquet") and "/chunk_" in o["Key"]), None,
-        )
-        if key is not None:
-          f = _S3RangeFile(self.store.client, self.bucket, key["Key"], size=key["Size"])
-          names = pq.ParquetFile(f).schema_arrow.names
-          mol = next((c for c in [header] + INPUT_C if c in names), None)
-          if mol is not None:
-            cols = [header if c == mol else c for c in names]
-      except Exception as e:
-        logger.debug(f"[read] could not read stored columns: {e}")
-      self._cached_columns = cols
+      names = stored_columns(self.store, self.bucket, self.base) or []
+      mol = next((c for c in [header] + INPUT_C if c in names), None)
+      self._cached_columns = [header if c == mol else c for c in names] if mol else [header]
     return self._cached_columns
 
   def _warn_not_found(self, fetch, found):
@@ -1442,6 +1430,8 @@ class IsauraPull(_BaseTransfer):
       access_key=mcak,
       secrete=mcsk,
     ) as r:
+      if r.output_dimension is not None:
+        self._output_dimension = r.output_dimension  # C6: keep the cloud model's layout locally
       with console.status("Loading inputs...", spinner="dots"):
         wanted, _ = r._wanted()
       console.print(f"[green]✓[/green] {len(wanted):,} inputs loaded from {input_name}")
@@ -1599,7 +1589,8 @@ class IsauraPush:
             local_store, src_bucket, cloud_store, dst_bucket, tmpdir
           )
         base = get_base(self.model_id, self.model_version)
-        upload_catalog_json(cloud_store, dst_bucket, base, merged_entries, cloud_chunks, tmpdir)
+        dim = (read_catalog(local_store, src_bucket, base, tmpdir) or {}).get("output_dimension")
+        upload_catalog_json(cloud_store, dst_bucket, base, merged_entries, cloud_chunks, tmpdir, dim)
       finally:
         try:
           shutil.rmtree(tmpdir)

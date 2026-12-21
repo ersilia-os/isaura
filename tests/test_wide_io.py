@@ -1761,3 +1761,25 @@ def test_c3_reorder_takes_first_stored_copy_and_pads_misses(monkeypatch):
   assert list(out["x"].iloc[[0, 1, 3]]) == [1, 2, 2] and pd.isna(out["x"].iloc[2])
   assert list(reader._reorder(["a"], "input", found.iloc[[1]])["x"]) == [1]
   assert reader._reorder(["a"], "input", found.iloc[[1]])["x"].dtype == "int32"  # no miss, no upcast
+
+
+@pytest.mark.parametrize("status,text", [(404, "404: Not Found"), (200, "404: Not Found"), (200, "[1, 2]")])
+def test_c6_fetch_schema_from_github_rejects_error_pages(monkeypatch, status, text):
+  import isaura.metadata
+
+  class Resp:
+    status_code = status
+
+  Resp.text = text
+  monkeypatch.setattr(isaura.metadata, "_github_get", lambda mid, f: Resp())
+  with pytest.raises(RuntimeError, match="no usable metadata for eosx"):
+    isaura.metadata.fetch_schema_from_github("eosx")
+
+
+def test_c6_github_requests_have_a_timeout(monkeypatch):
+  import isaura.metadata
+
+  seen = {}
+  monkeypatch.setattr(isaura.metadata.requests, "get", lambda url, **kw: seen.update(kw))
+  isaura.metadata._github_get("eosx", "metadata.json")
+  assert seen.get("timeout")
