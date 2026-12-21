@@ -141,15 +141,12 @@ def write_access_file(existed, data, access, dir):
       access: Access level string ("public" or "private").
       dir: Local file path to write the JSON to.
   """
-  try:
-    if data:
-      m = [{"input": i, "access": access} for i in data]
-      if existed:
-        m = m + existed
-      with open(dir, "w") as f:
-        json.dump(m, f, indent=2)
-  except Exception as e:
-    logger.error(e)
+  if data:  # errors propagate (P3): a tag file that silently failed to write must not be uploaded
+    m = [{"input": i, "access": access} for i in data]
+    if existed:
+      m = m + existed
+    with open(dir, "w") as f:
+      json.dump(m, f, indent=2)
 
 
 def docker_is_installed() -> bool:

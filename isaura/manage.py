@@ -11,7 +11,7 @@ from rich.progress import (
   TimeElapsedColumn,
   TimeRemainingColumn,
 )
-from isaura.base import _BaseTransfer, BloomIndex, TrancheState, LocationSink, build_location_index, scan_chunk_locations, read_complete_keys, MinioStore, DuckDBMinio, _S3RangeFile, upload_catalog_json
+from isaura.base import _BaseTransfer, BloomIndex, TrancheState, LocationSink, PendingKeys, download_if_exists, build_location_index, scan_chunk_locations, read_complete_keys, MinioStore, DuckDBMinio, _S3RangeFile, upload_catalog_json
 from isaura.helpers import (
   ACCESS_FILE,
   BLOOM_FILENAME,
@@ -197,8 +197,8 @@ class IsauraWriter:
     self.store = MinioStore(endpoint=endpoint, access=access_key, secret=secrete)
     self.store.require_bucket(self.bucket)
     self.tmpdir = make_temp("isaura_writter_")
-    self.access = self._read_bucket_access()
     bind_temp_dirs(self, self.tmpdir)
+    self.access = self._read_bucket_access()
     self.metadata_path = os.path.join(self.tmpdir, ACCESS_FILE)
     # W4: wide models track molecules via index.sqlite + bloom, not the JSON index — skip
     # loading/writing it (saves ~300 MB RAM on wide writes). Narrow keeps the JSON index.
@@ -222,6 +222,7 @@ class IsauraWriter:
     # index.sqlite from this). Wide-only; narrow path untouched.
     if getattr(self.chunk_state, "wide", False):
       self.chunk_state.loc_sink = LocationSink(os.path.join(self.tmpdir, "loc_index.sqlite"))
+    self.pending = PendingKeys(self.bi, self.chunk_state)
     self.buffers = []
     self.buf_rows = 0
     self.schema_cols = None
@@ -241,28 +242,32 @@ class IsauraWriter:
       self.chunk_state.column_types = resolve_write_types(self.model_id, self.schema_cols)
 
   def _read_bucket_access(self):
-    """Resolve access level: hardcoded for canonical buckets, read from access.json for custom ones."""
+    """Resolve access level: hardcoded for canonical buckets, read from access.json for custom ones.
+
+    P3: only a truly absent access.json means public; unreadable or unknown values raise."""
     if self.bucket == PUB:
       return "public"
     if self.bucket == PRI:
       return "private"
     local = os.path.join(self.tmpdir, f"bucket_access_{uuid.uuid4().hex}.json")
-    try:
-      self.store.download_file(self.bucket, ACCESS_FILE, local)
-      with open(local, "r", encoding="utf-8") as f:
-        return json.load(f).get("access", "public")
-    except Exception:
+    if not download_if_exists(self.store, self.bucket, ACCESS_FILE, local):
       return "public"
+    with open(local, "r", encoding="utf-8") as f:
+      raw = json.load(f)
+    val = raw.get("access") if isinstance(raw, dict) else None
+    acc = str(val or "").strip().lower()
+    if acc not in ("public", "private"):
+      raise ValueError(f"{self.bucket}/{ACCESS_FILE}: access is {val!r}, expected 'public' or 'private'")
+    return acc
 
   def _load_metadata(self):
-    """Download and parse the existing access metadata file, or return None if absent."""
+    """Download and parse the existing access metadata file, or return None if absent (P6: other errors raise)."""
     local = os.path.join(self.tmpdir, f"{uuid.uuid4().hex}.json")
     try:
-      self.store.download_file(self.bucket, self.access_key, local)
+      if not download_if_exists(self.store, self.bucket, self.access_key, local):
+        return None
       with open(local, "r", encoding="utf-8") as f:
         return json.load(f)
-    except Exception:
-      return None
     finally:
       try:
         os.remove(local)
@@ -270,16 +275,13 @@ class IsauraWriter:
         pass
 
   def _upload_metadata(self, inputs):
-    """Merge newly written inputs into the access metadata file and upload to MinIO."""
+    """Merge newly written inputs into the access metadata file and upload to MinIO (raises on failure)."""
     if not self.metadata_path or not self.bucket:
       return
-    try:
-      existed = self._load_metadata()
-      write_access_file(existed, inputs, self.access, self.metadata_path)
-      self.store.upload_file(self.metadata_path, self.bucket, f"{self.base_prefix}/{ACCESS_FILE}")
-      logger.debug(f"{ACCESS_FILE} -> minio://{self.bucket}/{self.base_prefix}/{ACCESS_FILE}")
-    except Exception as e:
-      logger.warning(f"metadata upload failed: {e}")
+    existed = self._load_metadata()
+    write_access_file(existed, inputs, self.access, self.metadata_path)
+    self.store.upload_file(self.metadata_path, self.bucket, f"{self.base_prefix}/{ACCESS_FILE}")
+    logger.debug(f"{ACCESS_FILE} -> minio://{self.bucket}/{self.base_prefix}/{ACCESS_FILE}")
 
   def _set_schema(self, row):
     """Infer and store column schema from the first row seen."""
@@ -295,6 +297,7 @@ class IsauraWriter:
     self.chunk_state.flush(self.buffers, self.schema_cols)
     self.buffers = []
     self.buf_rows = 0
+    self.pending.checkpoint()  # P9: the filter is uploaded only after the rows it covers
 
   def write(self, df=None, show_progress: bool = True):
     """Write model outputs to MinIO, skipping rows already in the store.
@@ -357,11 +360,12 @@ class IsauraWriter:
         else:
           inputs = pd.Series([""] * len(chunk), index=chunk.index, dtype="object")
         non_blank = inputs != ""
+        pending = self.pending
         if hasattr(self.bi, "sbf"):
           sbf = self.bi.sbf
-          not_seen = non_blank & ~inputs.map(lambda v: v in sbf)
+          not_seen = non_blank & ~inputs.map(lambda v: v in sbf or v in pending)
         else:
-          not_seen = non_blank & ~inputs.map(self.bi.seen)
+          not_seen = non_blank & ~inputs.map(lambda v: self.bi.seen(v) or v in pending)
         # Bloom check runs before registration, so inputs repeated within one batch all read
         # as new; keep only the first (avoids dup rows + wide UNIQUE(key) index crash).
         not_seen &= ~inputs.duplicated(keep="first")
@@ -374,8 +378,7 @@ class IsauraWriter:
           new.extend(added_inputs)
           self.buffers.extend(new_df.to_dict("records"))
           self.buf_rows += added
-          for smi in added_inputs:
-            self.bi.register(smi, rc=(1, 1))
+          self.pending.add(added_inputs)
           self._flush_if_needed()
         if progress is not None and task_id is not None:
           progress.advance(task_id, len(chunk))
@@ -390,6 +393,7 @@ class IsauraWriter:
     self.chunk_state.finalize_chunks()
     # W4 step 2: build + upload index.sqlite from the captured locations (wide-only).
     build_location_index(getattr(self.chunk_state, "loc_sink", None), self.store, self.bucket, self.base_prefix)
+    self.pending.commit(everything=True)  # every row is uploaded by now
     self.bi.persist()
     if new:
       self._upload_metadata(new)

@@ -87,7 +87,7 @@ public and private writers share one temporary index file (same `tmpdir_sinkw`,
 The inflated public index also makes `push` add private keys to the cloud public Bloom filter.
 **Change:** one index file per writer. Behaviour change: yes (fixes it).
 
-**P3. Missing or unknown access tags fail open to public.** *Proposed.* Any tag other than exactly
+**P3. Missing or unknown access tags fail open to public.** *Done* (unknown or missing tags raise; an absent project access.json still means public; tests test_p3_*). Any tag other than exactly
 `private` (a typo, `"Private "`, a missing field) routes to public
 ([base.py:1724](../isaura/base.py#L1724)); a missing or unreadable bucket `access.json` is read as
 public ([manage.py:243](../isaura/manage.py#L243)); a failed tag upload is ignored. **Change:**
@@ -102,7 +102,7 @@ level; validate names against S3 rules (lowercase, 3–63 characters). Behaviour
 is ignored, and with `-y` there is no warning ([cli.py:348](../isaura/cli.py#L348)). **Change:** error
 when `--version` is given without `--model-id`. Behaviour change: yes.
 
-**P6. Unreadable index files are treated as absent, then overwritten.** *Proposed.* Any error while
+**P6. Unreadable index files are treated as absent, then overwritten.** *Done* (only a missing file means new, any other load error raises; tests test_p6_*). Any error while
 downloading `bloom.pkl` or `index.json` (timeout, server error, the MinIO lock error) gives an empty
 filter, which the caller later uploads over the real one
 ([base.py:405](../isaura/base.py#L405)). During `push`, the cloud forgets every molecule other
@@ -119,7 +119,7 @@ number ([base.py:854](../isaura/base.py#L854)). Pinned by the strict xfail test
 `test_pushes_from_two_machines_keep_both`. **Change:** unique chunk names (for example a random
 suffix), so files never collide. Behaviour change: chunk file names.
 
-**P9. The Bloom filter checkpoint is uploaded before the rows it covers.** *Proposed.* Every 50,000
+**P9. The Bloom filter checkpoint is uploaded before the rows it covers.** *Done* (molecules join the filter only after their rows are uploaded; tests test_p9_*). Every 50,000
 molecules ([base.py:460](../isaura/base.py#L460)). A crash mid-write leaves the store claiming
 molecules it never wrote. **Change:** upload the filter only after the rows. Behaviour change: no
 (only after a crash).
@@ -130,7 +130,8 @@ code on every machine that reads it, and the format is tied to the unmaintained 
 trusted.
 
 **P11. `~/.isaura/.env` holds cloud secrets with default permissions** (readable by every local user
-on this machine: `-rw-rw-r--`). *Proposed.* **Change:** `chmod 600`. Behaviour change: no.
+on this machine: `-rw-rw-r--`). *Done* (`~/.isaura/.env` is owner-only, existing files are tightened; tests
+`test_p11_*`). Behaviour change: no.
 
 **P12. The local MinIO listens on all network interfaces** with fixed credentials
 (`isaura/configs/docker-compose.yml`). *Proposed.* Anyone on the same network can read and write the

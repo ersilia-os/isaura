@@ -1,4 +1,4 @@
-import boto3, duckdb, gc, json, os, pandas as pd, pickle, pyarrow as pa, pyarrow.parquet as pq, requests, sqlite3, sys, time, uuid
+import boto3, collections, duckdb, gc, json, os, pandas as pd, pickle, pyarrow as pa, pyarrow.parquet as pq, requests, sqlite3, sys, time, uuid
 from isaura.const import INPUT_C as _INPUT_C, INDEX_SQLITE_FILE, INDEX_FORMAT, INDEX_GRANULARITY
 from botocore.config import Config
 from botocore.exceptions import ClientError
@@ -369,8 +369,7 @@ class BloomIndex:
   exact lookups can open just the one relevant chunk file instead of all of them.
 
   Both files are downloaded from MinIO on construction (or created fresh if
-  absent) and re-uploaded on every call to persist(). An automatic checkpoint
-  upload is triggered every CHECKPOINT_EVERY additions.
+  absent; any other load error raises) and re-uploaded on every call to persist().
 
   Args:
       store: MinioStore used for uploads and downloads.
@@ -403,23 +402,23 @@ class BloomIndex:
     self.local_bloom = os.path.join(local_dir, bloom_filename)
     self.local_index = os.path.join(local_dir, "index.json")
     os.makedirs(local_dir, exist_ok=True)
-    try:
-      self.store.download_file(self.bucket, self.bloom_key, self.local_bloom)
+    # P6: only "not found" means a new store; any other download or unpickle error raises, so a
+    # transient failure never yields an empty filter that persist() would upload over the real one.
+    if download_if_exists(self.store, self.bucket, self.bloom_key, self.local_bloom):
       with open(self.local_bloom, "rb") as f:
         self.sbf = pickle.load(f)
       logger.debug(f"loaded bloom {self.bucket}/{self.bloom_key}")
-    except Exception:
+    else:
       self.sbf = ScalableBloomFilter(
         mode=ScalableBloomFilter.SMALL_SET_GROWTH, initial_capacity=initial_capacity, error_rate=error_rate
       )
       logger.debug("created new bloom")
     if load_index:
-      try:
-        self.store.download_file(self.bucket, self.index_key, self.local_index)
+      if download_if_exists(self.store, self.bucket, self.index_key, self.local_index):
         with open(self.local_index, "r", encoding="utf-8") as f:
           self.index = json.load(f)
         logger.debug(f"loaded index {self.bucket}/{self.index_key} entries={len(self.index)}")
-      except Exception:
+      else:
         self.index = {}
         logger.debug("created new index")
     else:
@@ -448,7 +447,7 @@ class BloomIndex:
   def register(self, v, rc=None):
     """Add v to the Bloom filter and optionally record its (row, chunk) coordinates.
 
-    Triggers a checkpoint persist to MinIO every CHECKPOINT_EVERY additions.
+    Never uploads (P9): callers persist() only once the rows for v are stored.
 
     Args:
         v: Molecule SMILES string to register.
@@ -458,8 +457,6 @@ class BloomIndex:
     if rc is not None and self.index is not None and (v not in self.index):
       self.index[v] = list(rc)
     self._added += 1
-    if self._added >= CHECKPOINT_EVERY:
-      self.persist()
 
   def persist(self, retries=3):
     """Save the Bloom filter and JSON index to MinIO with atomic local writes.
@@ -508,6 +505,41 @@ class BloomIndex:
               f"index upload failed after {retries} attempts: {e}"
             ) from e
     self._added = 0
+
+
+class PendingKeys:
+  """Molecules queued in row order; they join the Bloom filter only once ChunkState reports
+  their rows uploaded (P9), so a persisted filter never claims a row that is not stored."""
+
+  def __init__(self, bi, chunk_state):
+    self.bi, self.cs = bi, chunk_state
+    self.queue = collections.deque()
+    self.keys = set()
+    self.done = 0
+
+  def __contains__(self, v):
+    return v in self.keys
+
+  def add(self, vs):
+    self.queue.extend(vs)
+    self.keys.update(vs)
+
+  def commit(self, everything=False):
+    """Register the keys whose rows are uploaded (all queued keys if everything); return the count."""
+    n = len(self.queue) if everything else max(0, min(self.cs.uploaded_rows - self.done, len(self.queue)))
+    for _ in range(n):
+      v = self.queue.popleft()
+      self.keys.discard(v)
+      self.bi.register(v, rc=(1, 1))
+    self.done += n
+    return n
+
+  def checkpoint(self):
+    """Commit uploaded keys; upload the filter every CHECKPOINT_EVERY new keys (it may lag the
+    rows after a crash, causing re-writes, but never claims rows that are not stored)."""
+    self.commit()
+    if self.bi._added >= CHECKPOINT_EVERY:
+      self.bi.persist()
 
 
 class LocationSink:
@@ -739,6 +771,8 @@ class ChunkState:
     self.loc_sink = None
     self.key_col = None
     self.state = {}
+    # Rows of this session already uploaded, in write order (P9: PendingKeys commits by it).
+    self.uploaded_rows = 0
     # Wide byte-sized accumulation (Workstream 3): file/row-group sizes are
     # derived from the first typed table (_calibrate); rows stream into one
     # ParquetWriter kept open on local disk across flushes and uploaded at
@@ -927,6 +961,7 @@ class ChunkState:
           writer.close()
       os.replace(tmp, local)
     self.store.upload_file(local, self.bucket, os_key)
+    self.uploaded_rows += len(rows)
     if not existing_local:
       try:
         os.remove(local)
@@ -975,6 +1010,7 @@ class ChunkState:
           writer.close()
       os.replace(tmp, local)
     self.store.upload_file(local, self.bucket, os_key)
+    self.uploaded_rows += len(df)
     if not existing_local:
       try:
         os.remove(local)
@@ -1028,6 +1064,7 @@ class ChunkState:
     self._open_writer = None
     os_key = f"{hive_prefix(self.base)}/chunk_{self._open_idx}.parquet"
     self.store.upload_file(self._open_path, self.bucket, os_key)
+    self.uploaded_rows += self._open_rows
     logger.debug(f"[chunk] uploaded chunk idx={self._open_idx} rows={self._open_rows}")
     try:
       os.remove(self._open_path)
@@ -1287,6 +1324,7 @@ class _SinkWriter:
     # index.sqlite from this). Wide-only; narrow path untouched.
     if self.chunk_state.wide:
       self.chunk_state.loc_sink = LocationSink(os.path.join(self.tmpdir, "loc_index.sqlite"))
+    self.pending = PendingKeys(self.bi, self.chunk_state)
     self.buffers = []
     self.buf_rows = 0
     self.schema_cols = None
@@ -1319,8 +1357,8 @@ class _SinkWriter:
       else:
         inputs = pd.Series([""] * len(df), index=df.index, dtype="object")
       non_blank = inputs != ""
-      sbf = self.bi.sbf
-      not_seen = non_blank & ~inputs.map(lambda v: v in sbf)
+      sbf, pending = self.bi.sbf, self.pending
+      not_seen = non_blank & ~inputs.map(lambda v: v in sbf or v in pending)
       # Bloom check runs before registration, so inputs repeated within one batch all read
       # as new; keep only the first (avoids dup rows + wide UNIQUE(key) index crash).
       not_seen &= ~inputs.duplicated(keep="first")
@@ -1333,8 +1371,7 @@ class _SinkWriter:
         logger.debug(f"[sink] in={n_in} added=0 seen={skipped_seen} blank={skipped_blank}")
         return 0
       self.last_added_inputs = inputs.loc[not_seen].tolist()
-      for smi in inputs.loc[not_seen]:
-        self.bi.register(smi, rc=(1, 1))
+      self.pending.add(self.last_added_inputs)
       self.buffers.append(new_df)
       self.buf_rows += added
       logger.debug(
@@ -1361,6 +1398,7 @@ class _SinkWriter:
     self.buf_rows = 0
     del merged
     gc.collect()
+    self.pending.checkpoint()  # P9: the filter is uploaded only after the rows it covers
 
   def finalize(self, access_records=None, schema_cols=None):
     """Flush any remaining buffered rows, persist the Bloom filter and index, and upload catalog.json.
@@ -1386,6 +1424,7 @@ class _SinkWriter:
     if self.chunk_state.loc_sink is not None:
       self.chunk_state.loc_sink.close()
     gc.collect()
+    self.pending.commit(everything=True)  # every row is uploaded by now
     self.bi.persist()
     if access_records:
       self._merge_access_records(access_records)
@@ -1413,6 +1452,11 @@ def download_if_exists(store, bucket, key, local):
   try:
     store.download_file(bucket, key, local)
     return True
+  except FileNotFoundError:
+    # Local stores (test fakes) signal a missing key this way; a missing local dir is a real error.
+    if os.path.isdir(os.path.dirname(local) or "."):
+      return False
+    raise
   except ClientError as e:
     if e.response.get("Error", {}).get("Code") in ("404", "NoSuchKey"):
       return False
@@ -1727,7 +1771,7 @@ class _BaseTransfer:
     """Route rows from the source bucket to the public and/or private buckets based on access metadata.
 
     Reads all rows for the wanted inputs, splits them by access level ("private" →
-    isaura-private, everything else → isaura-public), and writes each subset via
+    isaura-private, "public" → isaura-public; any other tag raises), and writes each subset via
     a _SinkWriter. Also registers all copied inputs with the NNS service.
 
     If self.output_dir is set, falls back to _dump() instead (local filesystem copy).
@@ -1743,12 +1787,21 @@ class _BaseTransfer:
       self._dump()
       return
     route = {}
+    bad = []
     for d in meta_list:
       inp = (d.get("input") or "").strip()
       if not inp:
         continue
-      acc = (d.get("access") or "").lower()
+      acc = str(d.get("access") or "").strip().lower()
+      if acc not in ("public", "private"):  # P3: fail closed, never default to public
+        bad.append((inp, d.get("access")))
+        continue
       route[inp] = "priv" if acc == "private" else "pub"
+    if bad:
+      raise ValueError(
+        f"[copy] {len(bad)} molecule(s) have an access tag other than 'public'/'private' "
+        f"(e.g. {bad[0][0]!r}: {bad[0][1]!r}); fix access.json before persisting"
+      )
     all_wanted = list(route.keys())
     logger.info(f"[copy] inputs={len(all_wanted)} rss={rss_mb():.0f}MB")
     has_priv = any((v == "priv" for v in route.values()))

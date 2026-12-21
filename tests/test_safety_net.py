@@ -291,3 +291,156 @@ def test_pushes_from_two_machines_keep_both(s3, fake_models, monkeypatch, model,
 
   first = [mol(i) for i in range(15)]
   pd.testing.assert_frame_equal(read(model, v, CLOUD_PUB, first), read(model, v, LOCAL_PUB, first))
+
+
+# --- Workstream 2 fixes -------------------------------------------------------------------------
+def stored_bytes(store, bucket, key):
+  return store.client.get_object(Bucket=bucket, Key=key)["Body"].read()
+
+
+def fail_downloads(monkeypatch, bucket, suffix):
+  """Make MinioStore downloads of `bucket/*suffix` fail with a server error (not a 404)."""
+  from botocore.exceptions import ClientError
+
+  from isaura.base import MinioStore
+
+  real = MinioStore.download_file
+
+  def broken(self, b, key, local):
+    if b == bucket and key.endswith(suffix):
+      raise ClientError({"Error": {"Code": "500", "Message": "Internal Server Error"}}, "HeadObject")
+    return real(self, b, key, local)
+
+  monkeypatch.setattr(MinioStore, "download_file", broken)
+
+
+def fail_uploads(monkeypatch, suffix):
+  from isaura.base import MinioStore
+
+  real = MinioStore.upload_file
+
+  def broken(self, local, b, key, extra_args=None):
+    if key.endswith(suffix):
+      raise RuntimeError(f"simulated upload failure for {key}")
+    return real(self, local, b, key, extra_args)
+
+  monkeypatch.setattr(MinioStore, "upload_file", broken)
+  return lambda: monkeypatch.setattr(MinioStore, "upload_file", real)
+
+
+@pytest.mark.parametrize("model,rows,stored", [
+  pytest.param(NARROW, narrow_rows, "bloom.pkl", id="narrow-bloom"),
+  pytest.param(NARROW, narrow_rows, "index.json", id="narrow-index"),
+  pytest.param(NARROW, narrow_rows, ACCESS_FILE, id="narrow-access"),
+  pytest.param(WIDE, wide_rows, "bloom.pkl", id="wide-bloom"),
+])
+def test_p6_write_aborts_when_stored_file_is_unreadable(project, monkeypatch, model, rows, stored):
+  # P6: a non-404 download error must abort, never start from empty and overwrite the real file.
+  b, v, store = project["bucket"], project["version"], project["store"]
+  write(model, v, b, rows(range(5)))
+  key = f"{get_base(model, v)}/{stored}"
+  before = stored_bytes(store, b, key)
+  fail_downloads(monkeypatch, b, key)
+  with pytest.raises(Exception, match="500|Internal"):
+    write(model, v, b, rows(range(5, 10)))
+  assert stored_bytes(store, b, key) == before
+
+
+@pytest.mark.parametrize("model,rows", KINDS)
+def test_p6_push_aborts_when_cloud_bloom_is_unreadable(s3, fake_models, monkeypatch, model, rows):
+  v = _unique_version()
+  write(model, v, LOCAL_PUB, rows(range(0, 5)))
+  IsauraPush(model, v, LOCAL_PUB).push()
+  key = f"{get_base(model, v)}/bloom.pkl"
+  before = stored_bytes(s3, CLOUD_PUB, key)
+  write(model, v, LOCAL_PUB, rows(range(5, 10)))
+  fail_downloads(monkeypatch, CLOUD_PUB, key)
+  with pytest.raises(Exception, match="500|Internal"):
+    IsauraPush(model, v, LOCAL_PUB).push()
+  assert stored_bytes(s3, CLOUD_PUB, key) == before, "cloud bloom was overwritten"
+
+
+@pytest.mark.parametrize("model,rows", KINDS)
+def test_p9_bloom_never_claims_rows_whose_chunk_failed_to_upload(project, monkeypatch, model, rows):
+  # P9: chunk_1 uploads, chunk_2 fails; the stored filter may claim chunk_1's molecules only.
+  import isaura.base
+  import isaura.manage
+
+  b, v, store = project["bucket"], project["version"], project["store"]
+  monkeypatch.setattr(isaura.base, "CHECKPOINT_EVERY", 3, raising=False)  # old per-register checkpoint
+  monkeypatch.setattr(isaura.manage, "WRITE_INPUT_CHUNK_ROWS", 4)  # one flush per 4 input rows
+
+  def calibrate(self, table):  # wide: 4-row chunks of 2-row row groups
+    self._calibrated, self.max_rows, self.write_batch_rows = True, 4, 2
+    self.pq_wt_kw["row_group_size"] = 2
+
+  monkeypatch.setattr(isaura.base.ChunkState, "_calibrate", calibrate)
+  everything = [mol(i) for i in range(12)]
+  with IsauraWriter(input_csv=None, model_id=model, model_version=v, bucket=b) as w:
+    w.max_rows = w.chunk_state.max_rows = 4
+    heal = fail_uploads(monkeypatch, "chunk_2.parquet")
+    with pytest.raises(RuntimeError, match="simulated"):
+      w.write(df=rows(range(12)), show_progress=False)
+  assert seen(store, b, model, v, everything) == set(everything[:4])
+
+  # A retry stores the rest once, without duplicating chunk_1's molecules.
+  heal()
+  write(model, v, b, rows(range(12)))
+  assert catalog_entries(store, b, model, v) == 12
+  assert list(read(model, v, b, everything)["input"]) == everything
+
+
+def test_p3_copy_refuses_unknown_access_tag(project):
+  # P3: an unknown tag must stop persist, not send the molecule to the public bucket.
+  b, v, store = project["bucket"], project["version"], project["store"]
+  write(NARROW, v, b, narrow_rows(range(4)))
+  tags = [{"input": mol(0), "access": "public"}, {"input": mol(1), "access": "pubic"},
+          {"input": mol(2), "access": None}, {"input": mol(3), "access": "private"}]
+  with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+    json.dump(tags, f)
+  store.upload_file(f.name, b, f"{get_base(NARROW, v)}/{ACCESS_FILE}")
+  os.remove(f.name)
+  with IsauraCopy(model_id=NARROW, model_version=v, bucket=b) as c:
+    with pytest.raises(ValueError, match="2 molecule"):
+      c.copy()
+  everything = [mol(i) for i in range(4)]
+  assert not seen(store, LOCAL_PUB, NARROW, v, everything)
+  assert not seen(store, LOCAL_PRI, NARROW, v, everything)
+
+
+def test_p3_copy_accepts_padded_private_tag(project):
+  b, v, store = project["bucket"], project["version"], project["store"]
+  set_project_access(store, b, " Private ")
+  write(NARROW, v, b, narrow_rows(range(3)))
+  with IsauraCopy(model_id=NARROW, model_version=v, bucket=b) as c:
+    assert c.copy() == (3, 0)
+  assert seen(store, LOCAL_PRI, NARROW, v, [mol(i) for i in range(3)]) == {mol(i) for i in range(3)}
+
+
+@pytest.mark.parametrize("content", ['{"access": "secret"}', "{}", "not json"], ids=["unknown", "missing", "corrupt"])
+def test_p3_writer_refuses_bad_project_access_file(project, content):
+  b, v, store = project["bucket"], project["version"], project["store"]
+  with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+    f.write(content)
+  store.upload_file(f.name, b, ACCESS_FILE)
+  os.remove(f.name)
+  with pytest.raises(ValueError):
+    write(NARROW, v, b, narrow_rows(range(3)))
+
+
+def test_p3_writer_project_access_file_unreadable_or_absent(project, monkeypatch):
+  b, v, store = project["bucket"], project["version"], project["store"]
+  store.client.delete_object(Bucket=b, Key=ACCESS_FILE)
+  with IsauraWriter(input_csv=None, model_id=NARROW, model_version=v, bucket=b) as w:
+    assert w.access == "public", "a project without access.json stays public"
+  set_project_access(store, b, "private")
+  fail_downloads(monkeypatch, b, ACCESS_FILE)
+  with pytest.raises(Exception, match="500|Internal"):
+    IsauraWriter(input_csv=None, model_id=NARROW, model_version=v, bucket=b)
+
+
+def test_p3_writer_raises_when_access_tags_fail_to_upload(project, monkeypatch):
+  b, v = project["bucket"], project["version"]
+  fail_uploads(monkeypatch, f"/{ACCESS_FILE}")
+  with pytest.raises(RuntimeError, match="simulated"):
+    write(NARROW, v, b, narrow_rows(range(3)))

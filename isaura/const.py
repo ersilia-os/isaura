@@ -3,19 +3,34 @@ from pathlib import Path
 
 import psutil
 
+
+def write_private_file(path, text):
+  """Write text readable by the owner only (P11: ~/.isaura/.env holds cloud secrets)."""
+  path = Path(path)
+  path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+  os.chmod(path.parent, 0o700)
+  fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+  os.fchmod(fd, 0o600)  # O_CREAT's mode is ignored for an existing file
+  with os.fdopen(fd, "w") as f:
+    f.write(text)
+
+
 try:
   from dotenv import load_dotenv
   _user_env = Path.home() / ".isaura" / ".env"
   if not _user_env.exists():
-    _user_env.parent.mkdir(parents=True, exist_ok=True)
-    _user_env.write_text(
+    write_private_file(
+      _user_env,
       "MINIO_ENDPOINT=http://127.0.0.1:9000\n"
       "NNS_ENDPOINT=http://127.0.0.1:8080\n"
       "DEFAULT_BUCKET_NAME=isaura-public\n"
       "DEFAULT_PRIVATE_BUCKET_NAME=isaura-private\n"
       "MINIO_LOCAL_AK=minioadmin123\n"
-      "MINIO_LOCAL_SK=minioadmin1234\n"
+      "MINIO_LOCAL_SK=minioadmin1234\n",
     )
+  elif _user_env.stat().st_mode & 0o077:  # tighten files created by older versions
+    os.chmod(_user_env.parent, 0o700)
+    os.chmod(_user_env, 0o600)
   load_dotenv(dotenv_path=_user_env, override=True)
 except Exception:
   pass

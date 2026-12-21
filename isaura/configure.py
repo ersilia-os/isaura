@@ -20,6 +20,7 @@ from isaura.const import (
     MINIO_CLOUD_SK,
     MINIO_PRIV_CLOUD_AK,
     MINIO_PRIV_CLOUD_SK,
+    write_private_file,
 )
 
 console = Console()
@@ -64,9 +65,8 @@ def _read_env_file(path: Path) -> dict:
 
 
 def _write_env_file(path: Path, vars_dict: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
     lines = [f"{k}={v}" for k, v in vars_dict.items()]
-    path.write_text("\n".join(lines) + "\n")
+    write_private_file(path, "\n".join(lines) + "\n")  # P11: owner-only, it holds secrets
 
 
 def configure_show(reveal: bool = False) -> None:

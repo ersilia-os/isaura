@@ -1147,6 +1147,9 @@ def test_writer_uses_small_chunks_for_wide_models(monkeypatch):
     def ensure_bucket(self, bucket):
       return None
 
+    def download_file(self, *args, **kwargs):
+      raise FileNotFoundError
+
   class FakeBloom:
     def __init__(self, *args, **kwargs):
       self._added = 0
@@ -1211,7 +1214,7 @@ def test_writer_buffers_raw_rows_until_flush(monkeypatch):
 
   class FakeChunkState:
     def __init__(self, *args, **kwargs):
-      pass
+      self.uploaded_rows = 0
 
     def _list_chunks(self):
       return []
@@ -1617,3 +1620,89 @@ def test_wide_writer_survives_all_duplicate_write(tmp_path, monkeypatch):
     writer.write(df=pd.DataFrame(_wide_chunk_rows(10, start=10), columns=cols), show_progress=False)
     assert _index_keys(writer) >= {f"s{i}" for i in range(10, 20)}
     assert all(f"s{i}" in writer.bi.sbf for i in range(20))
+
+
+# --- Workstream 2 fixes -------------------------------------------------------------------------
+class _ErrorStore(LocalStore):
+  def download_file(self, bucket, key, local):
+    from botocore.exceptions import ClientError
+    raise ClientError({"Error": {"Code": "SlowDown", "Message": "busy"}}, "HeadObject")
+
+
+def test_p6_bloom_index_missing_files_start_empty(tmp_path):
+  from isaura.base import BloomIndex
+  bi = BloomIndex(LocalStore(str(tmp_path / "s3")), "bucket", "m/v1/tranches", str(tmp_path / "tmp"))
+  assert len(bi.sbf) == 0 and bi.index == {}
+
+
+def test_p6_bloom_index_raises_on_server_error(tmp_path):
+  from botocore.exceptions import ClientError
+  from isaura.base import BloomIndex
+  with pytest.raises(ClientError):
+    BloomIndex(_ErrorStore(str(tmp_path)), "bucket", "m/v1/tranches", str(tmp_path / "tmp"))
+
+
+@pytest.mark.parametrize("name", ["bloom.pkl", "index.json"])
+def test_p6_bloom_index_raises_on_corrupt_file(tmp_path, name):
+  from isaura.base import BloomIndex
+  path = tmp_path / "s3" / "bucket" / "m" / "v1" / "tranches" / name
+  path.parent.mkdir(parents=True)
+  path.write_bytes(b"\x00 not a pickle or json")
+  with pytest.raises(Exception):
+    BloomIndex(LocalStore(str(tmp_path / "s3")), "bucket", "m/v1/tranches", str(tmp_path / "tmp"))
+
+
+def test_p6_download_if_exists_missing_local_dir_is_an_error(tmp_path):
+  from isaura.base import download_if_exists
+  store = LocalStore(str(tmp_path))
+  assert download_if_exists(store, "bucket", "absent.json", str(tmp_path / "x.json")) is False
+  (tmp_path / "bucket").mkdir()
+  (tmp_path / "bucket" / "here.json").write_text("{}")
+
+  class NoMkdirStore(LocalStore):  # boto3 does not create the local folder
+    def download_file(self, bucket, key, local):
+      open(local, "wb").close()
+  with pytest.raises(FileNotFoundError):
+    download_if_exists(NoMkdirStore(str(tmp_path)), "bucket", "here.json", str(tmp_path / "no" / "x.json"))
+
+
+def test_p11_env_writer_is_owner_only(tmp_path):
+  from isaura.const import write_private_file
+  env = tmp_path / ".isaura" / ".env"
+  env.parent.mkdir(mode=0o775)
+  env.write_text("OLD=1\n")
+  env.chmod(0o664)
+  write_private_file(env, "MINIO_CLOUD_SK=secret\n")
+  assert env.read_text() == "MINIO_CLOUD_SK=secret\n"
+  assert env.stat().st_mode & 0o777 == 0o600
+  assert env.parent.stat().st_mode & 0o777 == 0o700
+  fresh = tmp_path / "new" / ".env"
+  write_private_file(fresh, "A=1\n")
+  assert fresh.stat().st_mode & 0o777 == 0o600
+
+
+def test_p11_configure_writes_env_owner_only(tmp_path):
+  pytest.importorskip("questionary")
+  from isaura.configure import _write_env_file
+  env = tmp_path / ".isaura" / ".env"
+  _write_env_file(env, {"MINIO_CLOUD_SK": "secret"})
+  assert env.read_text() == "MINIO_CLOUD_SK=secret\n"
+  assert env.stat().st_mode & 0o777 == 0o600
+
+
+def test_p11_const_creates_and_tightens_env_on_import(tmp_path):
+  # const.py runs at import, so exercise it in a child process with its own HOME.
+  import subprocess
+  import sys
+  env = dict(os.environ)
+  env["HOME"] = str(tmp_path)
+  cmd = [sys.executable, "-c", "import isaura.const"]
+  subprocess.run(cmd, env=env, check=True)
+  cfg = tmp_path / ".isaura" / ".env"
+  assert cfg.stat().st_mode & 0o777 == 0o600
+  assert cfg.parent.stat().st_mode & 0o777 == 0o700
+  cfg.chmod(0o664)
+  cfg.parent.chmod(0o775)
+  subprocess.run(cmd, env=env, check=True)
+  assert cfg.stat().st_mode & 0o777 == 0o600
+  assert cfg.parent.stat().st_mode & 0o777 == 0o700
