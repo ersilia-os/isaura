@@ -41,7 +41,7 @@ change ersilia, not isaura).
 or `index.sqlite` (wide). The Bloom filter cannot list or delete keys; remove, push merge, count and
 inspect need the exact list.
 
-**K8. Each write session's `index.sqlite` holds only that session's molecules.** *Decided: change* (December 2026): each write adds its molecules to the existing index. By design
+**K8. Each write session's `index.sqlite` holds only that session's molecules.** *Done* (writes, persist and pull merge their rows into the stored index.sqlite; a model without one, or with a pre-K8 partial one, gets its older chunks scanned in once; tests test_k8_*). (December 2026): each write adds its molecules to the existing index. By design
 ([base.py:573](../isaura/base.py#L573)): readers fall back to a full scan when a key is missing.
 `push` and `inspect` were fixed for it in 2.4.4. Decide whether to keep this or merge the index on
 every write (costs a download per write; saves full scans later). Merging on every write removes the class of bugs behind the 2.4.4 push fix. Measure the cost in workstream 3.

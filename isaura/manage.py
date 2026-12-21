@@ -1361,7 +1361,7 @@ class IsauraMolRemover:
       if self._has_index_sqlite():
         sink = scan_chunk_locations(self.store, self.bucket, self.base_prefix, self.tmpdir)
         if sink.count:
-          build_location_index(sink, self.store, self.bucket, self.base_prefix)
+          build_location_index(sink, self.store, self.bucket, self.base_prefix, replace=True)
         else:
           self._delete_index_sqlite()
         sink.close()
@@ -1376,7 +1376,7 @@ class IsauraMolRemover:
       bi._added = 1
       bi.persist()  # writes bloom only
       if entries > 0:
-        build_location_index(sink, self.store, self.bucket, self.base_prefix)  # finalizes + uploads
+        build_location_index(sink, self.store, self.bucket, self.base_prefix, replace=True)  # finalizes + uploads
       else:
         self._delete_index_sqlite()
       sink.close()
@@ -1504,7 +1504,7 @@ class IsauraPush:
       merged_entries = len(cloud_bi.sbf)
       if rebuilt is not None:
         # The relayed index.sqlite covered only the last local write; replace it with the complete one.
-        build_location_index(rebuilt, cloud_store, dst_bucket, base)
+        build_location_index(rebuilt, cloud_store, dst_bucket, base, replace=True)
         rebuilt.close()
     else:
       # Legacy/narrow: merge the JSON index + bloom.

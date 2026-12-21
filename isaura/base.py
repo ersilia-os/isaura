@@ -583,14 +583,17 @@ class LocationSink:
     self.conn.commit()
     self._buf = []
 
-  def finalize_index(self):
+  def finalize_index(self, chunks=None):
     """Turn the raw loc table into the queryable index: a unique key index for fast
     batched lookups + a `meta` marker table (format/granularity/indexed_chunks/entries).
-    Commits but stays open, so a writer can keep adding across write() calls. Returns entries."""
+    Commits but stays open, so a writer can keep adding across write() calls. Returns entries.
+    `chunks`: the chunk indices the index covers (default: those its rows point to)."""
     self._drain()
     self.conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_loc_key ON loc(key)")
     (entries,) = self.conn.execute("SELECT COUNT(*) FROM loc").fetchone()
-    chunks = [r[0] for r in self.conn.execute("SELECT DISTINCT chunk FROM loc ORDER BY chunk")]
+    if chunks is None:
+      chunks = [r[0] for r in self.conn.execute("SELECT DISTINCT chunk FROM loc ORDER BY chunk")]
+    chunks = sorted(chunks)
     self.conn.execute("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)")
     self.conn.executemany(
       "INSERT OR REPLACE INTO meta(k, v) VALUES (?, ?)",
@@ -612,31 +615,110 @@ class LocationSink:
     self.conn = None
 
 
-def build_location_index(loc_sink, store, bucket, base, retries=3):
-  """Workstream 4 step 2: finalize a LocationSink into index.sqlite and upload it to
-  {base}/index.sqlite (a single-object PUT is atomic). No-op when nothing was captured —
-  we do NOT overwrite an existing index with an empty one. Returns entries indexed.
+def drop_repeated_keys(conn):
+  """Keep the first location of each key (legacy data can repeat rows) so UNIQUE(key) builds."""
+  conn.execute("DELETE FROM loc WHERE rowid NOT IN (SELECT MIN(rowid) FROM loc GROUP BY key)")
 
-  Covers only the keys this sink captured (one writer, across all its write() calls); an
-  incremental merge that adds to existing chunks yields a partial index (correct via the
-  read-side full-scan fallback). Full-rewrite paths (precalc, pull, W5) write everything
-  in one session, so the index is complete."""
+
+def chunk_files(store, bucket, base):
+  """{chunk index: object key} of a model's chunk_*.parquet files."""
+  out = {}
+  for o in store.list_keys(bucket, f"{hive_prefix(base)}/"):
+    k = o["Key"]
+    if k.endswith(".parquet") and "/chunk_" in k:
+      try:
+        out[int(os.path.basename(k).split("_")[1].split(".")[0])] = k
+      except ValueError:
+        continue
+  return out
+
+
+def _stored_index_copy(store, bucket, key, path):
+  """Download the stored index.sqlite to path; return the chunks it covers, None if absent or unusable."""
+  if not download_if_exists(store, bucket, key, path):
+    return None
+  try:
+    conn = sqlite3.connect(path)
+    try:
+      fmt = conn.execute("SELECT v FROM meta WHERE k='format'").fetchone()
+      if not fmt or fmt[0] != INDEX_FORMAT:
+        raise ValueError(f"format {fmt!r}")
+      meta = conn.execute("SELECT v FROM meta WHERE k='indexed_chunks'").fetchone()
+      covered = set(json.loads(meta[0])) if meta else set()
+      covered.update(r[0] for r in conn.execute("SELECT DISTINCT chunk FROM loc"))
+      return covered
+    finally:
+      conn.close()
+  except Exception as e:
+    logger.warning(f"[loc] stored {key} is unusable ({e}); rebuilding it from the chunk files")
+    os.remove(path)
+    return None
+
+
+def _merge_with_stored(loc_sink, store, bucket, base):
+  """K8: (sink, covered chunks) holding the stored index plus loc_sink's rows; chunks the stored
+  index does not cover (none for a model without one) are scanned in once. Returns (loc_sink, None)
+  when the model has no index and no older chunks, so this session's rows are the whole index."""
+  loc_sink._drain()
+  tmpdir = os.path.dirname(loc_sink.path)
+  path = os.path.join(tmpdir, f"merged_{uuid.uuid4().hex}.sqlite")
+  covered = _stored_index_copy(store, bucket, f"{base.strip('/')}/{INDEX_SQLITE_FILE}", path)
+  session = {r[0] for r in loc_sink.conn.execute("SELECT DISTINCT chunk FROM loc")}
+  older = set(chunk_files(store, bucket, base)) - session - (covered or set())
+  if covered is None and not older:
+    return loc_sink, None
+  merged = LocationSink(path)  # the downloaded copy, or a fresh file
+  merged.conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_loc_key ON loc(key)")
+  if older:
+    logger.info(f"[loc] indexing {len(older)} chunk(s) of {bucket}/{base} missing from index.sqlite")
+    scanned = scan_chunk_locations(store, bucket, base, tmpdir, only=older)
+    scanned._drain()
+    drop_repeated_keys(scanned.conn)
+    _copy_loc_rows(scanned.conn, merged.conn, "INSERT OR IGNORE")  # an indexed location wins
+    scanned.close()
+    os.remove(scanned.path)
+  _copy_loc_rows(loc_sink.conn, merged.conn, "INSERT OR REPLACE")  # this session's rows are certain
+  merged.conn.commit()
+  return merged, (covered or set()) | older | session
+
+
+def _copy_loc_rows(src, dst, verb, batch=50000):
+  cur = src.execute("SELECT key, chunk, rg FROM loc")
+  while rows := cur.fetchmany(batch):
+    dst.executemany(f"{verb} INTO loc(key, chunk, rg) VALUES (?, ?, ?)", rows)
+
+
+def build_location_index(loc_sink, store, bucket, base, retries=3, replace=False):
+  """Finalize a LocationSink into index.sqlite and upload it to {base}/index.sqlite (a
+  single-object PUT is atomic). No-op when nothing was captured — never overwrites an existing
+  index with an empty one. Returns entries indexed.
+
+  K8: a write merges its rows into the stored index (indexing older chunks it lacks, once), so
+  the stored index lists every molecule. replace=True uploads loc_sink as the complete index
+  (remove and push, which rebuild it from all chunks). Indexes written before K8 may still be
+  partial; readers keep their full-scan fallback and read_complete_keys its rebuild for them."""
   if loc_sink is None:
     return 0
   if loc_sink.count == 0:
     return 0
-  entries = loc_sink.finalize_index()
-  key = f"{base.strip('/')}/{INDEX_SQLITE_FILE}"
-  for attempt in range(1, retries + 1):
-    try:
-      store.upload_file(loc_sink.path, bucket, key)
-      break
-    except Exception as e:
-      if attempt < retries:
-        logger.warning(f"index.sqlite upload attempt {attempt}/{retries} failed: {e}")
-        time.sleep(1)
-      else:
-        raise RuntimeError(f"index.sqlite upload failed after {retries} attempts: {e}") from e
+  target, chunks = (loc_sink, None) if replace else _merge_with_stored(loc_sink, store, bucket, base)
+  try:
+    entries = target.finalize_index(chunks)
+    key = f"{base.strip('/')}/{INDEX_SQLITE_FILE}"
+    for attempt in range(1, retries + 1):
+      try:
+        store.upload_file(target.path, bucket, key)
+        break
+      except Exception as e:
+        if attempt < retries:
+          logger.warning(f"index.sqlite upload attempt {attempt}/{retries} failed: {e}")
+          time.sleep(1)
+        else:
+          raise RuntimeError(f"index.sqlite upload failed after {retries} attempts: {e}") from e
+  finally:
+    if target is not loc_sink:
+      target.close()
+      os.remove(target.path)
   logger.debug(f"[loc] uploaded index.sqlite entries={entries} -> {bucket}/{key}")
   return entries
 
@@ -741,7 +823,7 @@ def resolve_output_dimension(store, bucket, base, tmpdir, github, required=False
 def read_complete_keys(store, bucket, base, tmpdir):
   """Every molecule key stored for a model, as (keys, rebuilt_sink); (None, None) without index.sqlite.
 
-  index.sqlite covers only the write session that uploaded it (see build_location_index). When it
+  Safety net for indexes written before K8, which cover only one write session: when index.sqlite
   holds fewer keys than catalog.json records, the keys are rebuilt from the chunk files and the
   complete index is returned as a finalized LocationSink (the caller closes it); otherwise None."""
   keys = read_index_keys(store, bucket, base, tmpdir)
@@ -753,29 +835,21 @@ def read_complete_keys(store, bucket, base, tmpdir):
   logger.debug(f"[index] index.sqlite has {len(keys)} keys, catalog.json {expected}: rebuilding from chunks")
   sink = scan_chunk_locations(store, bucket, base, tmpdir)
   sink._drain()
-  # Legacy data can hold repeated rows; keep one location per key so the unique index builds.
-  sink.conn.execute("DELETE FROM loc WHERE rowid NOT IN (SELECT MIN(rowid) FROM loc GROUP BY key)")
+  drop_repeated_keys(sink.conn)
   sink.finalize_index()
   return [r[0] for r in sink.conn.execute("SELECT key FROM loc")], sink
 
 
-def scan_chunk_locations(store, bucket, base, tmpdir, key_cols=_INPUT_C):
+def scan_chunk_locations(store, bucket, base, tmpdir, key_cols=_INPUT_C, only=None):
   """Rebuild-from-data counterpart to write-time capture (Option B): read the input/smiles
   column back from every chunk_*.parquet under {base}/data/, one row group at a time (no
   output decode), into a fresh LocationSink recording exact (key, chunk, row_group). Used to
   rebuild the index after a delete rewrites chunks, and as the offline backfill for legacy
-  models. Bounded RAM — one chunk file + one string column at a time. Returns the sink."""
+  models. Bounded RAM — one chunk file + one string column at a time. `only`: chunk indices
+  to scan (default all). Returns the sink."""
   sink = LocationSink(os.path.join(tmpdir, f"rescan_{uuid.uuid4().hex}.sqlite"))
-  prefix = f"{hive_prefix(base)}/"
-  keys = sorted(
-    k["Key"]
-    for k in store.list_keys(bucket, prefix)
-    if k["Key"].endswith(".parquet") and "/chunk_" in k["Key"]
-  )
-  for okey in keys:
-    try:
-      cidx = int(os.path.basename(okey).split("_")[1].split(".")[0])
-    except Exception:
+  for cidx, okey in sorted(chunk_files(store, bucket, base).items()):
+    if only is not None and cidx not in only:
       continue
     local = os.path.join(tmpdir, f"rescan_{uuid.uuid4().hex}.parquet")
     try:

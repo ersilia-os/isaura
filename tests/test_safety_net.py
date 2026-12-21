@@ -867,3 +867,78 @@ def test_c7_allow_inferred_types_restores_old_fallback(project, monkeypatch, run
   write(NARROW, v, b, narrow_rows(range(5)))
   assert list(read(NARROW, v, b, [mol(i) for i in range(5)])["input"]) == [mol(i) for i in range(5)]
   assert any("ISAURA_ALLOW_INFERRED_TYPES set" in w for w in warns)
+
+
+# --- index.sqlite lists every molecule (K8) ----------------------------------------------------
+def index_locations(store, bucket, model, version, complete=True):
+  """{key: (chunk, rg)} in the stored index.sqlite, and the same read back from the chunk files."""
+  import sqlite3
+
+  from isaura.base import scan_chunk_locations
+
+  base = get_base(model, version)
+  with tempfile.TemporaryDirectory() as d:
+    local = os.path.join(d, "index.sqlite")
+    store.download_file(bucket, f"{base}/index.sqlite", local)
+    conn = sqlite3.connect(local)
+    stored = {k: (c, g) for k, c, g in conn.execute("SELECT key, chunk, rg FROM loc")}
+    meta = dict(conn.execute("SELECT k, v FROM meta"))
+    conn.close()
+    sink = scan_chunk_locations(store, bucket, base, d)
+    sink._drain()
+    truth = {k: (c, g) for k, c, g in sink.conn.execute("SELECT key, chunk, rg FROM loc")}
+    sink.close()
+  assert int(meta["entries"]) == len(stored)
+  if complete:
+    assert sorted(json.loads(meta["indexed_chunks"])) == sorted({c for c, _ in truth.values()})
+  return stored, truth
+
+
+def test_k8_index_lists_every_write_session(project):
+  b, v, store = project["bucket"], project["version"], project["store"]
+  write(WIDE, v, b, wide_rows(range(0, 10)))
+  write(WIDE, v, b, wide_rows(range(10, 20)))
+  everything = [mol(i) for i in range(20)]
+  stored, truth = index_locations(store, b, WIDE, v)
+  assert stored == truth and set(stored) == set(everything)
+  with tempfile.TemporaryDirectory() as d:
+    assert set(read_index_keys(store, b, get_base(WIDE, v), d)) == set(everything)
+  with reader_for(WIDE, v, b) as r:
+    assert r._compute_wide_locations(everything) is not None, "reader fell back to a full scan"
+
+
+@pytest.mark.parametrize("legacy", ["no-index", "partial-index"])
+def test_k8_write_completes_a_legacy_index(project, monkeypatch, legacy):
+  import functools
+
+  import isaura.base
+  import isaura.manage
+
+  b, v, store = project["bucket"], project["version"], project["store"]
+  write(WIDE, v, b, wide_rows(range(0, 10)))
+  store.client.delete_object(Bucket=b, Key=f"{get_base(WIDE, v)}/index.sqlite")
+  if legacy == "partial-index":  # a pre-K8 writer uploads only its own session's keys
+    with monkeypatch.context() as m:
+      m.setattr(isaura.manage, "build_location_index",
+                functools.partial(isaura.base.build_location_index, replace=True))
+      write(WIDE, v, b, wide_rows(range(10, 20)))
+    assert set(index_locations(store, b, WIDE, v, complete=False)[0]) == {mol(i) for i in range(10, 20)}
+  write(WIDE, v, b, wide_rows(range(20, 25)))
+  stored, truth = index_locations(store, b, WIDE, v)
+  assert stored == truth
+  assert set(stored) == {mol(i) for i in range(25 if legacy == "partial-index" else 10)} | {
+    mol(i) for i in range(20, 25)
+  }
+
+
+def test_k8_persist_merges_into_the_canonical_index(project):
+  v, store = project["version"], project["store"]
+  for ids in (range(0, 10), range(10, 15)):
+    proj = f"proj-{uuid.uuid4().hex[:10]}"
+    store.ensure_bucket(proj)
+    set_project_access(store, proj, "public")
+    write(WIDE, v, proj, wide_rows(ids))
+    with IsauraCopy(model_id=WIDE, model_version=v, bucket=proj) as c:
+      c.copy()
+  stored, truth = index_locations(store, LOCAL_PUB, WIDE, v)
+  assert stored == truth and set(stored) == {mol(i) for i in range(15)}

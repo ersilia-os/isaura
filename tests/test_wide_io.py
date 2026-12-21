@@ -464,8 +464,8 @@ def test_inspect_load_index_falls_back_to_sqlite(tmp_path, monkeypatch):
 
 
 def test_push_and_inspect_see_every_key_when_index_is_partial(tmp_path, monkeypatch):
-  # Each write session uploads an index.sqlite with only its own keys. Push and inspect must still
-  # see every stored molecule (rebuilt from the chunks), not just the last session's.
+  # Before K8 each write session uploaded an index.sqlite with only its own keys. Push and inspect must
+  # still see every stored molecule (rebuilt from the chunks), not just the last session's.
   import json, sqlite3, types
   from isaura.base import BloomIndex
   from isaura.manage import IsauraInspect, IsauraPush
@@ -476,7 +476,7 @@ def test_push_and_inspect_see_every_key_when_index_is_partial(tmp_path, monkeypa
   tr.loc_sink = LocationSink(str(s2 / "loc.sqlite"))
   tr.flush(_wide_chunk_rows(50, start=200), ["input"] + [f"d{j}" for j in range(150)])
   tr.finalize_chunks()
-  build_location_index(tr.loc_sink, store, "bucket", base)
+  build_location_index(tr.loc_sink, store, "bucket", base, replace=True)  # a pre-K8 session-only index
   with open(os.path.join(str(tmp_path), "bucket", base, "catalog.json"), "w") as f:
     json.dump({"entries": 250, "chunks": 0}, f)
   conn = sqlite3.connect(os.path.join(str(tmp_path), "bucket", base, "index.sqlite"))
