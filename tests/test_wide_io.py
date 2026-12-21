@@ -463,6 +463,44 @@ def test_inspect_load_index_falls_back_to_sqlite(tmp_path, monkeypatch):
   assert insp_cloud.load_index("bucket", "model", "v1") == {}
 
 
+def test_push_and_inspect_see_every_key_when_index_is_partial(tmp_path, monkeypatch):
+  # Each write session uploads an index.sqlite with only its own keys. Push and inspect must still
+  # see every stored molecule (rebuilt from the chunks), not just the last session's.
+  import json, sqlite3, types
+  from isaura.base import BloomIndex
+  from isaura.manage import IsauraInspect, IsauraPush
+  store, base = _build_wide_store_with_index(tmp_path, monkeypatch, n=200)
+  s2 = tmp_path / "session2"
+  s2.mkdir()
+  tr = TrancheState(store, "bucket", base, str(s2), 999999, output_dimension=150)
+  tr.loc_sink = LocationSink(str(s2 / "loc.sqlite"))
+  tr.flush(_wide_chunk_rows(50, start=200), ["input"] + [f"d{j}" for j in range(150)])
+  tr.finalize_chunks()
+  build_location_index(tr.loc_sink, store, "bucket", base)
+  with open(os.path.join(str(tmp_path), "bucket", base, "catalog.json"), "w") as f:
+    json.dump({"entries": 250, "chunks": 0}, f)
+  conn = sqlite3.connect(os.path.join(str(tmp_path), "bucket", base, "index.sqlite"))
+  assert conn.execute("SELECT COUNT(*) FROM loc").fetchone()[0] == 50  # partial, as written
+  conn.close()
+  every = {f"s{i}" for i in range(250)}
+
+  push = types.SimpleNamespace(model_id="model", model_version="v1")
+  tmpd = str(tmp_path / "merge_tmp")
+  os.makedirs(tmpd, exist_ok=True)
+  entries, _ = IsauraPush._merge_bloom_index(push, store, "bucket", store, "cloud", tmpd)
+  assert entries == 250
+  cloud_bi = BloomIndex(store, "cloud", base, str(tmp_path / "cloud_reload"), load_index=False)
+  assert all(cloud_bi.seen(k) for k in every)
+  conn = sqlite3.connect(os.path.join(str(tmp_path), "cloud", base, "index.sqlite"))
+  assert {r[0] for r in conn.execute("SELECT key FROM loc")} == every  # complete index on the cloud
+  conn.close()
+
+  insp = IsauraInspect(cloud=False)
+  insp._clients = lambda b: (store,)
+  insp.get_json = lambda *a, **k: None
+  assert set(insp.load_index("bucket", "model", "v1")) == every
+
+
 def test_reader_read_batched_to_csv_skips_index_load(monkeypatch, tmp_path):
   class FakeStore:
     def __init__(self, *args, **kwargs):
