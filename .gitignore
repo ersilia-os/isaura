@@ -128,3 +128,5 @@ dmypy.json
 # Pyre type checker
 .pyre/
 /data.h5
+# Benchmark report output (regenerate with benchmarks/report.py; the final report is committed under docs/)
+benchmarks/report/

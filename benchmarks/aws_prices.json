@@ -1,0 +1,9 @@
+{
+  "checked": "2026-12-21",
+  "region": "us-east-1 (placeholder: the migration plan uses the region of Ersilia's AWS account, to be confirmed)",
+  "source": "https://aws.amazon.com/s3/pricing/ (S3 Standard). Verify before quoting: prices change and differ by region.",
+  "get_per_1000": 0.0004,
+  "put_list_per_1000": 0.005,
+  "egress_per_gb": 0.09,
+  "notes": "GET price also covers HEAD. Egress = data transfer out to the internet, 0.09 USD/GB for the first 10 TB per month; the first 100 GB per month are free across the whole account. Transfer to a machine in the same AWS region is free."
+}
