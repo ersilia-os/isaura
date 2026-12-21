@@ -6,6 +6,7 @@ unnoticed. Golden files live in tests/golden/; regenerate with ISAURA_UPDATE_GOL
 
 import json
 import os
+import re
 import tempfile
 import uuid
 from pathlib import Path
@@ -456,3 +457,25 @@ def test_c1_padded_input_is_stored_stripped_and_readable(project, model, rows):
   out = read(model, v, b, [mol(0)])
   assert list(out["input"]) == [mol(0)]
   assert out.iloc[0]["key"] == "key0000"  # the stored row, not a blank one
+
+
+def test_c2_frame_without_molecule_column_raises_and_stores_nothing(project):
+  b, v, store = project["bucket"], project["version"], project["store"]
+  bad = narrow_rows(range(5)).rename(columns={"input": "molecule"})
+  with pytest.raises(ValueError, match="no 'input' or 'smiles' column.*molecule"):
+    write(NARROW, v, b, bad)
+  assert list(store.list_keys(b, f"{get_base(NARROW, v)}/")) == []
+
+
+@pytest.mark.parametrize("model,rows", KINDS)
+def test_c2_empty_inputs_are_dropped_not_stored_as_text(project, model, rows, capsys):
+  b, v, store = project["bucket"], project["version"], project["store"]
+  df = rows(range(4)).astype({"input": object})
+  df.loc[1, "input"] = float("nan")
+  df.loc[2, "input"] = None
+  write(model, v, b, df)
+  assert seen(store, b, model, v, ["nan", "None"]) == set()
+  assert catalog_entries(store, b, model, v) == 2
+  assert set(stored_index_keys(store, b, model, v)) == {mol(0), mol(3)}
+  out = " ".join(re.sub(r"\x1b\[[0-9;]*m", "", capsys.readouterr().out).split())
+  assert "2 blank inputs skipped" in out and "duplicates" not in out

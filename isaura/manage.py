@@ -11,7 +11,7 @@ from rich.progress import (
   TimeElapsedColumn,
   TimeRemainingColumn,
 )
-from isaura.base import _BaseTransfer, BloomIndex, TrancheState, LocationSink, PendingKeys, download_if_exists, build_location_index, scan_chunk_locations, read_complete_keys, MinioStore, DuckDBMinio, _S3RangeFile, upload_catalog_json
+from isaura.base import _BaseTransfer, BloomIndex, TrancheState, LocationSink, PendingKeys, molecule_keys, download_if_exists, build_location_index, scan_chunk_locations, read_complete_keys, MinioStore, DuckDBMinio, _S3RangeFile, upload_catalog_json
 from isaura.helpers import (
   ACCESS_FILE,
   BLOOM_FILENAME,
@@ -311,7 +311,7 @@ class IsauraWriter:
         df: Optional DataFrame to write instead of reading from input_csv.
         show_progress: Whether to display a Rich progress bar.
     """
-    total = dupes = 0
+    rows_in = blanks = 0
     new = []
     old_entries = len(self.bi.index) if self.bi.index is not None else len(self.bi.sbf)
     if df is not None:
@@ -349,16 +349,18 @@ class IsauraWriter:
       for chunk in chunk_iter:
         if chunk is None or chunk.empty:
           continue
+        col, inputs = molecule_keys(chunk)
+        if col is None:  # C2: fail instead of reporting every row as a duplicate
+          src = "the DataFrame" if df is not None else self.input_csv
+          raise ValueError(
+            f"{src} has no 'input' or 'smiles' column (found: {', '.join(map(str, chunk.columns))})"
+          )
         if self.schema_cols is None:
           self.schema_cols = list(chunk.columns)
           logger.debug(f"writer schema: {self.schema_cols[:10]}")
           self._apply_column_types()
-        col = "input" if "input" in chunk.columns else ("smiles" if "smiles" in chunk.columns else None)
-        if col:
-          inputs = chunk[col].astype(str).str.strip()
-        else:
-          inputs = pd.Series([""] * len(chunk), index=chunk.index, dtype="object")
         non_blank = inputs != ""
+        blanks += int((~non_blank).sum())
         pending = self.pending
         if hasattr(self.bi, "sbf"):
           sbf = self.bi.sbf
@@ -369,11 +371,9 @@ class IsauraWriter:
         # as new; keep only the first (avoids dup rows + wide UNIQUE(key) index crash).
         not_seen &= ~inputs.duplicated(keep="first")
         new_df = chunk.loc[not_seen]
-        if col:  # C1: store the stripped molecule, the same value the Bloom filter holds
-          new_df = new_df.assign(**{col: inputs.loc[not_seen]})
+        new_df = new_df.assign(**{col: inputs.loc[not_seen]})  # C1: store the stripped molecule
         added = len(new_df)
-        total += added
-        dupes += len(chunk) - added
+        rows_in += len(chunk)
         if added:
           added_inputs = inputs.loc[not_seen].tolist()
           new.extend(added_inputs)
@@ -402,9 +402,10 @@ class IsauraWriter:
     chunks = len(self.chunk_state._list_chunks())
     upload_catalog_json(self.store, self.bucket, self.base_prefix, entries, chunks, self.tmpdir)
     actual_new = entries - old_entries
-    actual_dupes = (total + dupes) - actual_new
+    actual_dupes = rows_in - blanks - actual_new
     dupes_str = f", [dim]{actual_dupes} duplicates skipped[/dim]" if actual_dupes else ""
-    console.print(f"[green]✓[/green] [bold]{self.model_id}/{self.model_version}[/bold] → [bold]{self.bucket}[/bold]: [bold]{actual_new}[/bold] molecules written{dupes_str}")
+    blanks_str = f", [yellow]{blanks} blank inputs skipped[/yellow]" if blanks else ""
+    console.print(f"[green]✓[/green] [bold]{self.model_id}/{self.model_version}[/bold] → [bold]{self.bucket}[/bold]: [bold]{actual_new}[/bold] molecules written{dupes_str}{blanks_str}")
 
   def close(self):
     """Close the location sink and release temporary directories created during construction."""

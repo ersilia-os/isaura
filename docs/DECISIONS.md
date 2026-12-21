@@ -146,7 +146,7 @@ but store the original value ([manage.py:353](../isaura/manage.py#L353),
 [base.py:1311](../isaura/base.py#L1311)). A read of the clean molecule passes the Bloom check and
 finds no row. **Change:** store the stripped value. Behaviour change: only for padded inputs.
 
-**C2. A file without an `input`/`smiles` column writes nothing, silently.** *Proposed.* Every row is
+**C2. A file without an `input`/`smiles` column writes nothing, silently.** *Done* (December 2026: a frame/CSV without input or smiles raises ValueError; NaN/None/blank inputs are dropped and reported as blank inputs, separately from duplicates; tests test_c2_frame_without_molecule_column_raises_and_stores_nothing, test_c2_empty_inputs_are_dropped_not_stored_as_text, test_c2_sink_writer_drops_empty_inputs). Every row is
 dropped and reported as "duplicates skipped" (the cause of the eos3mk2/eos9ym3 header incident).
 Empty input cells are stored as the text `"nan"`. **Change:** fail on a missing column, drop empty
 inputs, report blanks separately from duplicates. Behaviour change: yes.

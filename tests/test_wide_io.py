@@ -1731,3 +1731,10 @@ def test_c1_sink_writer_stores_stripped_input(tmp_path, monkeypatch):
   df = pd.DataFrame({"key": ["a", "b"], "input": [" CCO ", "CN"], "v": [1.0, 2.0]})
   t = _sink_roundtrip(tmp_path, df)
   assert t.column("input").to_pylist() == ["CCO", "CN"]
+
+
+def test_c2_sink_writer_drops_empty_inputs(tmp_path, monkeypatch):
+  _no_run_columns(monkeypatch)
+  df = pd.DataFrame({"key": ["a", "b", "c"], "input": [None, "CN", float("nan")], "v": [1.0, 2.0, 3.0]})
+  t = _sink_roundtrip(tmp_path, df)
+  assert t.column("input").to_pylist() == ["CN"]

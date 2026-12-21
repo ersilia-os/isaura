@@ -507,6 +507,15 @@ class BloomIndex:
     self._added = 0
 
 
+def molecule_keys(df):
+  """Return (column, stripped keys) for the molecule column ("input", else "smiles"); NaN/None become ""."""
+  col = "input" if "input" in df.columns else ("smiles" if "smiles" in df.columns else None)
+  if col is None:
+    return None, pd.Series([""] * len(df), index=df.index, dtype="object")
+  vals = df[col]
+  return col, vals.astype(str).str.strip().where(vals.notna(), "")
+
+
 class PendingKeys:
   """Molecules queued in row order; they join the Bloom filter only once ChunkState reports
   their rows uploaded (P9), so a persisted filter never claims a row that is not stored."""
@@ -1350,11 +1359,7 @@ class _SinkWriter:
         # pull/copy re-write already-stored rows: keep source types exactly, heal only
         # numeric-as-text losslessly; the run_columns contract is for new ingestions only.
         self.chunk_state.column_types = resolve_copy_types(self.model_id, df)
-      col = "input" if "input" in df.columns else ("smiles" if "smiles" in df.columns else None)
-      if col:
-        inputs = df[col].astype(str).str.strip()
-      else:
-        inputs = pd.Series([""] * len(df), index=df.index, dtype="object")
+      col, inputs = molecule_keys(df)
       non_blank = inputs != ""
       sbf, pending = self.bi.sbf, self.pending
       not_seen = non_blank & ~inputs.map(lambda v: v in sbf or v in pending)
