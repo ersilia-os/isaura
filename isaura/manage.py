@@ -11,7 +11,7 @@ from rich.progress import (
   TimeElapsedColumn,
   TimeRemainingColumn,
 )
-from isaura.base import _BaseTransfer, BloomIndex, TrancheState, LocationSink, PendingKeys, molecule_keys, download_if_exists, build_location_index, scan_chunk_locations, read_complete_keys, MinioStore, DuckDBMinio, _S3RangeFile, upload_catalog_json
+from isaura.base import _BaseTransfer, BloomIndex, TrancheState, LocationSink, PendingKeys, molecule_keys, bucket_access, download_if_exists, build_location_index, scan_chunk_locations, read_complete_keys, MinioStore, DuckDBMinio, _S3RangeFile, upload_catalog_json
 from isaura.helpers import (
   ACCESS_FILE,
   BLOOM_FILENAME,
@@ -245,20 +245,7 @@ class IsauraWriter:
     """Resolve access level: hardcoded for canonical buckets, read from access.json for custom ones.
 
     P3: only a truly absent access.json means public; unreadable or unknown values raise."""
-    if self.bucket == PUB:
-      return "public"
-    if self.bucket == PRI:
-      return "private"
-    local = os.path.join(self.tmpdir, f"bucket_access_{uuid.uuid4().hex}.json")
-    if not download_if_exists(self.store, self.bucket, ACCESS_FILE, local):
-      return "public"
-    with open(local, "r", encoding="utf-8") as f:
-      raw = json.load(f)
-    val = raw.get("access") if isinstance(raw, dict) else None
-    acc = str(val or "").strip().lower()
-    if acc not in ("public", "private"):
-      raise ValueError(f"{self.bucket}/{ACCESS_FILE}: access is {val!r}, expected 'public' or 'private'")
-    return acc
+    return bucket_access(self.store, self.bucket, self.tmpdir)
 
   def _load_metadata(self):
     """Download and parse the existing access metadata file, or return None if absent (P6: other errors raise)."""
@@ -1515,10 +1502,12 @@ class IsauraPull(_BaseTransfer):
         r._prepare_read()
       console.print(f"[green]✓[/green] All {len(wanted):,} found in cloud index")
       fetch_t0 = time.time()
-      out = self._pull_batched(r.read_batched(ordered=False))
-      console.print(f"[green]✓[/green] {out[0]:,} rows fetched and stored locally ({time.time() - fetch_t0:.1f}s)")
-    console.print(f"[green]✓[/green] [bold]{self.model_id}/{self.model_version}[/bold] pulled [bold]{out[0]:,}[/bold] rows from [bold]{self.bucket}[/bold] in {time.time() - t0:.1f}s")
-    logger.debug(f"pulled objects={out}")
+      added, _ = self._pull_batched(r.read_batched(ordered=False))
+      already = len(set(wanted)) - added  # C11: count this run's molecules, not the local total
+      already_str = f", {already:,} already local" if already > 0 else ""
+      console.print(f"[green]✓[/green] {added:,} molecules added locally{already_str} ({time.time() - fetch_t0:.1f}s)")
+    console.print(f"[green]✓[/green] [bold]{self.model_id}/{self.model_version}[/bold] pulled [bold]{added:,}[/bold] new molecules from [bold]{self.bucket}[/bold] in {time.time() - t0:.1f}s")
+    return added
 
 
 class IsauraPush:

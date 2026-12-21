@@ -1452,6 +1452,26 @@ class _SinkWriter:
     self.store.upload_file(local, self.bucket, key)
 
 
+def bucket_access(store, bucket, tmpdir):
+  """Access of a bucket: fixed for the canonical buckets, else its access.json (absent means public).
+
+  P3: an unreadable file or a value other than public/private raises."""
+  if bucket == pub_bucket:
+    return "public"
+  if bucket == priv_bucket:
+    return "private"
+  local = os.path.join(tmpdir, f"bucket_access_{uuid.uuid4().hex}.json")
+  if not download_if_exists(store, bucket, ACCESS_FILE, local):
+    return "public"
+  with open(local, "r", encoding="utf-8") as f:
+    raw = json.load(f)
+  val = raw.get("access") if isinstance(raw, dict) else None
+  acc = str(val or "").strip().lower()
+  if acc not in ("public", "private"):
+    raise ValueError(f"{bucket}/{ACCESS_FILE}: access is {val!r}, expected 'public' or 'private'")
+  return acc
+
+
 def download_if_exists(store, bucket, key, local):
   """Download key to local; False if it does not exist. Any other error raises, so callers
   never mistake an unreadable file for a missing one and overwrite it."""
@@ -1717,7 +1737,7 @@ class _BaseTransfer:
         chunks: Iterable of DataFrames, each with an "input" column.
 
     Returns:
-        Tuple of (total_rows_added, 0).
+        Tuple of (molecules_added_this_run, 0).
     """
     t0 = time.time()
     wt = _SinkWriter(
@@ -1729,10 +1749,12 @@ class _BaseTransfer:
       max_rows=self._chunk_row_limit(),
       output_dimension=self._get_output_dimension(),
     )
+    access = bucket_access(self.store, self.bucket, self.tmpdir)  # fail before writing anything
     tp = 0
     apprx_inputs = []
     schema_cols = None
     mol_col = None
+    added_inputs = []
     for chunk in chunks:
       if chunk is None or chunk.empty:
         continue
@@ -1742,19 +1764,21 @@ class _BaseTransfer:
       added = wt.add_rows(chunk)
       tp += added
       if added:
+        added_inputs.extend(wt.last_added_inputs)
         apprx_inputs.extend(chunk[mol_col].astype(str).tolist())
+    # C11: tag pulled molecules with the local bucket's access so they can be persisted later.
+    records = [{"input": i, "access": access} for i in added_inputs]
     with console.status("Storing to local MinIO...", spinner="dots"):
-      wt.finalize(schema_cols=schema_cols)
-    actual = len(wt.bi.index) if wt.bi.index is not None else len(wt.bi.sbf)
+      wt.finalize(access_records=records, schema_cols=schema_cols)
     if apprx_inputs:
       try:
         post_apprx(pd.DataFrame({"input": apprx_inputs}), self.collection)
       except Exception as e:
         logger.warning(f"[pull] post_apprx failed: {e}")
     logger.debug(
-      f"[pull] done rows={actual} chunk_limit={self._chunk_row_limit()} output_dim={self._get_output_dimension()} elapsed={time.time() - t0:.1f}s rss={rss_mb():.0f}MB"
+      f"[pull] done added={tp} chunk_limit={self._chunk_row_limit()} output_dim={self._get_output_dimension()} elapsed={time.time() - t0:.1f}s rss={rss_mb():.0f}MB"
     )
-    return (actual, 0)
+    return (tp, 0)
 
   def _dump(self):
     """Download every object in the bucket to self.output_dir, preserving key paths."""

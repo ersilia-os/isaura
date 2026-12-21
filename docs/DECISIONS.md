@@ -196,7 +196,7 @@ touching any index if a chunk fails, de-duplicate keys. Behaviour change: yes.
 [base.py:1342](../isaura/base.py#L1342)); a retry can store rows twice. **Change:** let errors abort
 the command.
 
-**C11. `pull` reports the wrong count.** *Proposed.* "N rows fetched" prints the total stored locally,
+**C11. `pull` reports the wrong count.** *Done* (December 2026: pull prints the molecules added this run plus how many were already local, and writes access.json tags with the local bucket's access; tests test_c11_pull_counts_only_molecules_added_this_run, test_c11_pulled_model_has_access_tags). "N rows fetched" prints the total stored locally,
 not the rows pulled ([base.py:1671](../isaura/base.py#L1671)). Pulled models get no per-model
 `access.json`, so they cannot be persisted later.
 

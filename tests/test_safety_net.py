@@ -524,3 +524,42 @@ def test_c12_inspect_uses_bloom_filter_like_read(project, tmp_path):
   store.client.delete_object(Bucket=b, Key=f"{get_base(NARROW, v)}/index.json")  # read never needs it
   assert len(read(NARROW, v, b, [mol(1)])) == 1
   assert _inspect_inputs(b, NARROW, v, tmp_path, "input", [mol(1)]) == [mol(1)]
+
+
+# --- Pull (C11) ---------------------------------------------------------------------------------
+def pull_from(monkeypatch, src, model, version, dst, inputs, tmp_path):
+  """Pull from 'cloud' bucket src into local bucket dst (one MinIO plays both stores)."""
+  import isaura.manage as manage
+  real = manage.IsauraReader
+  monkeypatch.setattr(manage, "IsauraReader", lambda **kw: real(**{**kw, "bucket": src}))
+  csv_in = tmp_path / "pull.csv"
+  pd.DataFrame({"input": inputs}).to_csv(csv_in, index=False)
+  with manage.IsauraPull(model, version, dst, str(csv_in)) as p:
+    return p.pull()
+
+
+@pytest.mark.parametrize("model,rows", KINDS)
+def test_c11_pull_counts_only_molecules_added_this_run(project, monkeypatch, tmp_path, capsys, model, rows):
+  b, v, store = project["bucket"], project["version"], project["store"]
+  write(model, v, b, rows(range(10)))
+  dst = f"proj-{uuid.uuid4().hex[:10]}"
+  store.ensure_bucket(dst)
+  set_project_access(store, dst, "private")
+  write(model, v, dst, rows(range(3)))  # already local
+  added = pull_from(monkeypatch, b, model, v, dst, [mol(i) for i in range(6)], tmp_path)
+  assert added == 3
+  out = " ".join(re.sub(r"\x1b\[[0-9;]*m", "", capsys.readouterr().out).split())
+  assert "3 molecules added locally, 3 already local" in out
+  assert catalog_entries(store, dst, model, v) == 6
+
+
+@pytest.mark.parametrize("dst,access", [(LOCAL_PUB, "public"), (LOCAL_PRI, "private"), ("project", "private")])
+def test_c11_pulled_model_has_access_tags(project, monkeypatch, tmp_path, dst, access):
+  b, v, store = project["bucket"], project["version"], project["store"]
+  write(NARROW, v, b, narrow_rows(range(4)))
+  if dst == "project":
+    dst = f"proj-{uuid.uuid4().hex[:10]}"
+    store.ensure_bucket(dst)
+    set_project_access(store, dst, "private")
+  pull_from(monkeypatch, b, NARROW, v, dst, [mol(i) for i in range(4)], tmp_path)
+  assert stored_access_tags(store, dst, NARROW, v) == {mol(i): access for i in range(4)}
