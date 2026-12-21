@@ -1407,51 +1407,46 @@ class _SinkWriter:
         df: DataFrame with an "input" or "smiles" column identifying each molecule.
 
     Returns:
-        Number of new rows added (after deduplication).
+        Number of new rows added (after deduplication). Errors propagate (C10): a failed cast or
+        upload must abort the command, not read as "0 rows added".
     """
-    try:
-      if df is None or df.empty:
-        logger.debug("[sink] empty batch")
-        self.last_added_inputs = []
-        return 0
-      n_in = len(df)
-      if self.schema_cols is None:
-        self.schema_cols = list(df.columns)
-        # pull/copy re-write already-stored rows: keep source types exactly, heal only
-        # numeric-as-text losslessly; the run_columns contract is for new ingestions only.
-        self.chunk_state.column_types = resolve_copy_types(self.model_id, df, self.source_schema)
-      col, inputs = molecule_keys(df)
-      non_blank = inputs != ""
-      sbf, pending = self.bi.sbf, self.pending
-      not_seen = non_blank & ~inputs.map(lambda v: v in sbf or v in pending)
-      # Bloom check runs before registration, so inputs repeated within one batch all read
-      # as new; keep only the first (avoids dup rows + wide UNIQUE(key) index crash).
-      not_seen &= ~inputs.duplicated(keep="first")
-      skipped_blank = int((~non_blank).sum())
-      skipped_seen = int(non_blank.sum() - not_seen.sum())
-      new_df = df.loc[not_seen]
-      if col:  # C1: store the stripped molecule, the same value the Bloom filter holds
-        new_df = new_df.assign(**{col: inputs.loc[not_seen]})
-      added = len(new_df)
+    if df is None or df.empty:
+      logger.debug("[sink] empty batch")
       self.last_added_inputs = []
-      if added == 0:
-        logger.debug(f"[sink] in={n_in} added=0 seen={skipped_seen} blank={skipped_blank}")
-        return 0
-      self.last_added_inputs = inputs.loc[not_seen].tolist()
-      self.pending.add(self.last_added_inputs)
-      self.buffers.append(new_df)
-      self.buf_rows += added
-      logger.debug(
-        f"[sink] in={n_in} added={added} seen={skipped_seen} blank={skipped_blank} buf={self.buf_rows}/{self.max_rows}"
-      )
-      if self.buf_rows >= self.max_rows:
-        self._flush()
-      return added
-    except RuntimeError:
-      raise  # column-contract violation must surface, never be silently swallowed
-    except Exception as e:
-      logger.error(f"[sink] error: {e}")
       return 0
+    n_in = len(df)
+    if self.schema_cols is None:
+      self.schema_cols = list(df.columns)
+      # pull/copy re-write already-stored rows: keep source types exactly, heal only
+      # numeric-as-text losslessly; the run_columns contract is for new ingestions only.
+      self.chunk_state.column_types = resolve_copy_types(self.model_id, df, self.source_schema)
+    col, inputs = molecule_keys(df)
+    non_blank = inputs != ""
+    sbf, pending = self.bi.sbf, self.pending
+    not_seen = non_blank & ~inputs.map(lambda v: v in sbf or v in pending)
+    # Bloom check runs before registration, so inputs repeated within one batch all read
+    # as new; keep only the first (avoids dup rows + wide UNIQUE(key) index crash).
+    not_seen &= ~inputs.duplicated(keep="first")
+    skipped_blank = int((~non_blank).sum())
+    skipped_seen = int(non_blank.sum() - not_seen.sum())
+    new_df = df.loc[not_seen]
+    if col:  # C1: store the stripped molecule, the same value the Bloom filter holds
+      new_df = new_df.assign(**{col: inputs.loc[not_seen]})
+    added = len(new_df)
+    self.last_added_inputs = []
+    if added == 0:
+      logger.debug(f"[sink] in={n_in} added=0 seen={skipped_seen} blank={skipped_blank}")
+      return 0
+    self.last_added_inputs = inputs.loc[not_seen].tolist()
+    self.pending.add(self.last_added_inputs)
+    self.buffers.append(new_df)
+    self.buf_rows += added
+    logger.debug(
+      f"[sink] in={n_in} added={added} seen={skipped_seen} blank={skipped_blank} buf={self.buf_rows}/{self.max_rows}"
+    )
+    if self.buf_rows >= self.max_rows:
+      self._flush()
+    return added
 
   def _flush(self):
     """Concatenate buffered DataFrames and write them to MinIO via ChunkState."""

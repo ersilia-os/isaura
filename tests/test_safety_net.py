@@ -778,3 +778,45 @@ def test_c8_persist_and_pull_keep_integer_column_with_blanks_as_int32(project, m
   pull_from(monkeypatch, b, NARROW, v, dst, [mol(i) for i in range(20)], tmp_path)
   assert chunk_type(store, dst, NARROW, v, "count") == "int32"
   pd.testing.assert_frame_equal(read(NARROW, v, dst, [mol(4), mol(5)]), read(NARROW, v, b, [mol(4), mol(5)]))
+
+
+# --- persist/pull errors abort (C10) ------------------------------------------------------------
+def fail_once(monkeypatch, bucket, suffix):
+  """The first upload of `bucket/*suffix` fails with a server error; later uploads succeed."""
+  from botocore.exceptions import ClientError
+
+  from isaura.base import MinioStore
+
+  real, hit = MinioStore.upload_file, []
+
+  def flaky(self, local, b, key, extra_args=None):
+    if b == bucket and key.endswith(suffix) and not hit:
+      hit.append(key)
+      raise ClientError({"Error": {"Code": "500", "Message": "simulated upload failure"}}, "PutObject")
+    return real(self, local, b, key, extra_args)
+
+  monkeypatch.setattr(MinioStore, "upload_file", flaky)
+
+
+def small_chunks(monkeypatch):
+  """4-row chunks (2-row row groups for wide) so persist flushes while still adding rows."""
+  import isaura.base
+
+  def calibrate(self, table):
+    self._calibrated, self.max_rows, self.write_batch_rows = True, 4, 2
+    self.pq_wt_kw["row_group_size"] = 2
+
+  monkeypatch.setattr(isaura.base.ChunkState, "_calibrate", calibrate)
+  monkeypatch.setattr(isaura.base._BaseTransfer, "_chunk_row_limit", lambda self: 4)
+
+
+@pytest.mark.parametrize("model,rows", KINDS)
+def test_c10_persist_chunk_upload_failure_aborts(project, monkeypatch, model, rows):
+  b, v, store = project["bucket"], project["version"], project["store"]
+  write(model, v, b, rows(range(10)))
+  small_chunks(monkeypatch)
+  fail_once(monkeypatch, LOCAL_PUB, ".parquet")
+  with pytest.raises(Exception, match="simulated upload failure"):
+    with IsauraCopy(model_id=model, model_version=v, bucket=b) as c:
+      c.copy()
+  assert not seen(store, LOCAL_PUB, model, v, [mol(i) for i in range(10)])

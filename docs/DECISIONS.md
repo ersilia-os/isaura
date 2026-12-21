@@ -191,7 +191,7 @@ scan is skipped, yet the molecules are removed from the index. Models with repea
 index rebuild after the chunks were rewritten. **Change:** rebuild from the chunk files, abort before
 touching any index if a chunk fails, de-duplicate keys. Behaviour change: yes.
 
-**C10. `persist` and `pull` swallow errors.** *Proposed.* `_SinkWriter.add_rows` catches everything but
+**C10. `persist` and `pull` swallow errors.** *Done* (persist and pull abort on any add_rows error; tests test_c10_persist_chunk_upload_failure_aborts). `_SinkWriter.add_rows` catches everything but
 `RuntimeError` (so a bad cast or failed upload becomes "0 rows added",
 [base.py:1342](../isaura/base.py#L1342)); a retry can store rows twice. **Change:** let errors abort
 the command.
