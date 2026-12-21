@@ -1706,3 +1706,21 @@ def test_p11_const_creates_and_tightens_env_on_import(tmp_path):
   subprocess.run(cmd, env=env, check=True)
   assert cfg.stat().st_mode & 0o777 == 0o600
   assert cfg.parent.stat().st_mode & 0o777 == 0o700
+
+
+def test_c13_log_messages_keep_square_brackets():
+  import io
+  from isaura.helpers import logger
+
+  con = logger.console
+  old_file, old_width = con.file, con.width
+  buf = io.StringIO()
+  con.file, con.width = buf, 200
+  try:
+    logger.info("[stream] c1cc[nH]c1")
+    logger.info("closing [/ tag")
+  finally:
+    con.file, con.width = old_file, old_width
+  out = buf.getvalue()
+  assert "[stream] c1cc[nH]c1" in out
+  assert "closing [/ tag" in out

@@ -265,8 +265,8 @@ class MinioStore:
       self.client.head_bucket(Bucket=bucket)
     except Exception:
       logger.error(
-        f"Project [bold]{bucket}[/bold] does not exist. "
-        f"Run [bold]isaura info[/bold] to see available projects or [bold]isaura create -pn {bucket} --access <public|private>[/bold] to create it."
+        f"Project '{bucket}' does not exist. Run 'isaura info' to see available projects or "
+        f"'isaura create -pn {bucket} --access <public|private>' to create it."
       )
       sys.exit(1)
 

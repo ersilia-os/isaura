@@ -204,7 +204,7 @@ not the rows pulled ([base.py:1671](../isaura/base.py#L1671)). Pulled models get
 while `read` uses the Bloom filter, so the two can disagree. **Change:** same header handling and same
 membership test as `read`.
 
-**C13. Log messages lose text in square brackets.** *Proposed.* The console logger reads messages as
+**C13. Log messages lose text in square brackets.** *Done* (December 2026: console logger uses markup=False; tests test_c13_log_messages_keep_square_brackets). The console logger reads messages as
 Rich markup ([logging.py:38](../isaura/logging.py#L38)): `[stream]`, `[dtype]` and SMILES atoms like
 `[nH]` disappear (checked: `c1cc[nH]c1` prints as `c1ccc1`), and a message containing `[/` is lost.
 **Change:** `markup=False`.

@@ -35,7 +35,7 @@ class Logger:
         pass
       self._console = None
     rich_handler = RichHandler(
-      rich_tracebacks=True, markup=True, log_time_format="%H:%M:%S", show_path=False
+      rich_tracebacks=True, markup=False, log_time_format="%H:%M:%S", show_path=False
     )
     self._rich_console = rich_handler.console
     self._console = self.logger.add(rich_handler, format="{message}", colorize=True, level=level)
