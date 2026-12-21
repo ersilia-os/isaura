@@ -1,22 +1,36 @@
-# Isaura code optimisation plan
+# Isaura: production readiness and optimisation plan
 
 *Audience: isaura developers. Status: draft for team review, December 2026.*
 
-## Why
+## Goal
 
-Isaura will hold precalculations for every model in the Ersilia Model Hub (up to 1,355,109 molecules per model, some models with 2,000+ output columns). The code works, but:
+**A version of isaura that is ready to be published.** That means code the team understands, trusts and can maintain, not only code that runs faster.
+
+Isaura will hold precalculations for every model in the Ersilia Model Hub (up to 1,355,109 molecules per model, some models with 2,000+ output columns). Its original developer has left. He recorded few of his design decisions, and parts of the code look generated quickly and never fully reviewed. The code is documented now, but nobody has yet gone through it to check each decision, remove stale code and tune it. In practice:
 
 - it is slow and memory-hungry on wide models, mostly because of data conversions left over from the old tranche design;
 - reads download more data than they need, which will cost time and money once the remote store is on AWS;
-- two index formats and two very large modules (`manage.py` 2.3k lines, `base.py` 1.8k lines) make bugs likely and fixes risky.
+- two index formats and two very large modules (`manage.py` 2.3k lines, `base.py` 1.8k lines) make bugs likely and fixes risky;
+- some behaviour is surprising or broken, and nothing records why it is the way it is (see the list in workstream 2).
 
-This plan makes isaura faster, lighter and easier to maintain **without changing the stored data format** (agreed). Two small metadata changes are proposed separately (workstream 5) for the team to decide.
+This plan does that work **without changing the stored data format** (agreed). Two small metadata changes are proposed separately (workstream 5) for the team to decide.
+
+## When is it ready to publish?
+
+We do not set speed targets in advance: we cannot know what is realistic before the code has been reviewed. Instead, a version is ready to publish when every item below is true:
+
+1. **Every design decision is explained or removed.** Anything in the code that looks odd either has a written reason in `docs/DECISIONS.md` or has been taken out.
+2. **No dead code.** Tranche leftovers, unused settings and `README.old.md` are gone. There is a decision on the approximate search (NNS) code: keep it, make it optional, or remove it.
+3. **Behaviour is protected by tests.** The tests from workstream 1 pass, CI runs them and `ruff` on every push, and the known bugs are fixed.
+4. **Configuration is predictable.** Importing isaura has no side effects, environment variables work as expected, and no endpoints or bucket names are hardcoded.
+5. **No large known waste in speed or memory.** For example, reading 1,000 molecules does not download a whole model. Every optimisation shows a before/after benchmark.
+6. **Release hygiene.** One version number everywhere, dependency ranges instead of exact pins, and a changelog.
 
 ## Rules for this work
 
 1. **Measure first.** No optimisation without a benchmark number before and after.
 2. **Keep behaviour.** The goals behind today's design stay (see "What must not change"). Tests pin them before code changes.
-3. **One change per PR**, each with its benchmark result in the description.
+3. **One change per commit**, each with its benchmark result in the message when it affects performance (see "How we work until the release").
 4. **Format compatible.** Data written by isaura 2.4.x must be readable by every new version, and the other way round, unless workstream 5 is approved.
 
 ## What must not change
@@ -49,14 +63,19 @@ Sizes: S = up to 2 days, M = up to a week, L = more than a week.
 
 ### 0. Benchmark and baseline (S) — first
 
-- Add `benchmarks/` with a script that runs against a local MinIO and records, per case: wall time, peak memory, **bytes downloaded**, number of S3 requests.
+- Add `benchmarks/` with a script that records, per case: wall time, peak memory, **bytes downloaded**, number of S3 requests. It runs against throwaway local MinIO servers, one playing the local store and one playing the remote, seeded with a read-only copy of the real models. It never writes to the real remote. See [benchmarks/README.md](benchmarks/README.md).
 - Cases:
   - Narrow model `eos8a4x` (200 float columns) and wide model `eos5axz` (2,048 int columns), as in [docs/BENCHMARK.md](docs/BENCHMARK.md).
   - Read 1k / 10k / 100k random molecules, and the full 1,355,109 set.
   - Write the full set; write 20 small batches of 1k (the ersilia pattern).
   - `push` and `pull` of one model.
-- Save results as `benchmarks/results/<date>_<version>.csv`; add a summary to `docs/BENCHMARK.md`.
-- **Done when:** baseline for 2.4.3 recorded; the team agrees 2–3 targets (e.g. "wide write of 1.35M molecules under X min and Y GB RAM").
+- Save results as `benchmarks/results/<date>_<version>_<stage>.csv`, where the stage label says what the run measures (`baseline`, `ws2-cleanup`, `ws3-write`, …); add a summary to `docs/BENCHMARK.md`.
+- `benchmarks/report.py` compares all stages, with narrow and wide models shown separately. It produces figures (speed-up against the baseline, and wall time, peak memory, data downloaded, S3 requests and estimated AWS cost per case) and a table of every number by stage. The costly cases (full-set writes, reads and pulls) run once per stage; the small reads run 3 times and show their spread.
+- What the benchmark is for, since there are no fixed targets:
+  - **Safety net:** clean-up PRs must not make anything slower or more memory-hungry by accident.
+  - **Priorities:** it shows where the real waste is, so effort goes where it pays off.
+  - **Evidence:** every performance commit shows before and after, which makes changes easier to review.
+- **Done when:** baseline for 2.4.3 recorded and summarised in `docs/BENCHMARK.md`.
 
 ### 1. Safety net: tests that pin behaviour (M) — before any refactor
 
@@ -66,12 +85,24 @@ The suite already covers a lot (84 tests, e.g. reorder with duplicates and all-m
 - `persist` routes public and private molecules correctly from a project bucket.
 - `remove` then read: removed molecules are gone; Bloom filter rebuilt.
 - `push` merge: two pushes of different molecules to the same remote model keep both.
-- Run `ruff check` and the unit tests in CI on every PR (today CI runs integration tests only).
+- Run `ruff check` and the unit tests in CI on every push and PR, including pushes to `perf/code-optimization` (today CI runs integration tests only).
 - Note: `test_writer_buffers_raw_rows_until_flush` pins today's row-dict buffer and will be rewritten in workstream 3.
 - **Done when:** all of the above pass on 2.4.3 unchanged.
 
-### 2. Structure and clean-up (M) — no behaviour change
+### 2. Code review, decision record and clean-up (L) — no behaviour change except bug fixes
 
+**Review first.** Go through the code one module at a time. For each design choice that looks odd, decide whether to keep it, change it or remove it. Record the decision and the reason in `docs/DECISIONS.md` (one short entry each). This record is the documentation the original developer did not leave, and it feeds workstreams 3–5.
+
+Known issues found so far (fix each, or record why it stays):
+- **Push can make a remote model unreadable (data integrity, urgent).** Every write replaces `index.sqlite` with only the molecules of that write session. This is deliberate, per the docstring of `build_location_index` ([base.py:573](isaura/base.py#L573)): reads fall back to scanning the files. But `push` treats `index.sqlite` as the complete molecule list and builds the remote Bloom filter from it. Measured in the benchmark: after one full write plus 20 small writes (the ersilia pattern), `push` left a remote Bloom filter with 1,000 molecules instead of 1,375,109, and reading 1,000 stored molecules from that remote copy failed with "inputs not indexed". All the data files are there; only the index and Bloom filter are wrong. Remote models pushed after more than one write session may be affected and should be checked.
+- `isaura read -o` fails on pyarrow 21, which `pyproject.toml` allows: `StreamingCsvSink` passes `quoting_header`, which only pyarrow 22+ accepts ([progress.py:46](isaura/progress.py#L46)).
+- `push` writes to buckets named `isaura-public` / `isaura-private` whatever the configuration says ([manage.py](isaura/manage.py), `IsauraPush.push`).
+- The version differs between `pyproject.toml` (2.4.3), the CLI banner and the installed package metadata (2.0.1).
+- The Bloom filter checkpoint (every 50,000 molecules, [base.py:460](isaura/base.py#L460)) is uploaded before the rows it covers. If a write or pull crashes midway, the store claims molecules it never wrote, and the next run skips them as duplicates.
+- The remote `eos8a4x/v1` stores 5 duplicate rows (1,355,114 rows for 1,355,109 molecules).
+- `access.json` is about 129 MB per model on the remote, larger than the data of `eos5axz` (see workstream 5, item 2).
+
+**Then clean up:**
 - Split the two large modules:
   ```
   isaura/
@@ -90,7 +121,7 @@ The suite already covers a lot (84 tests, e.g. reorder with duplicates and all-m
 - `const.py` stops writing `~/.isaura/.env` at import and stops overriding shell variables.
 - Dependencies: replace exact pins `pandas==2.3.0` and `psutil==7.0.0` with ranges, so isaura installs cleanly next to ersilia and model environments.
 - Delete `README.old.md`.
-- **Done when:** tests from workstream 1 pass, benchmark unchanged (±5%), no module over ~600 lines.
+- **Done when:** every module reviewed and its decisions in `docs/DECISIONS.md`; known issues fixed or explained; tests from workstream 1 pass; benchmark unchanged (±5%) apart from bug fixes; no module over ~600 lines.
 
 ### 3. Write path (L)
 
@@ -98,7 +129,7 @@ The suite already covers a lot (84 tests, e.g. reorder with duplicates and all-m
 2. **Bloom check per chunk in one pass**, not a Python lambda per row.
 3. **Narrow writes stop rewriting the open chunk.** Today each `write()` downloads the open chunk (up to 2M rows), rewrites it and uploads it ([base.py:1117](isaura/base.py#L1117)). Write a new chunk file instead (readers already list all `chunk_*.parquet`), and add `isaura compact` to merge small chunks into large ones as a maintenance task. Keeps "few, large files" without paying for it on every write.
 4. **Fewer metadata uploads.** Upload Bloom filter, index, `access.json` and `catalog.json` once per write call (plus checkpoints), not more.
-- **Done when:** wide full-set write meets the agreed target; 20 small writes no longer re-upload the open chunk; golden tests pass.
+- **Done when:** the benchmark shows clearly lower time and memory for full-set writes, with no other case worse; 20 small writes no longer re-upload the open chunk; golden tests pass.
 
 ### 4. Read path (L)
 
@@ -108,7 +139,7 @@ The suite already covers a lot (84 tests, e.g. reorder with duplicates and all-m
 4. **Write CSV straight from Arrow** (`pyarrow.csv.write_csv`) instead of pandas `to_csv`. Check how float32 values are printed against the golden files.
 5. **Wide reads fetch only the needed row groups** with range requests, using `index.sqlite`, instead of downloading whole chunk files to disk ([stream.py:174](isaura/stream.py#L174)).
 6. **Narrow reads use the index** to pick files and row groups, instead of scanning the input column of every file (depends on workstream 5, item 1).
-- **Done when:** bytes downloaded per query drop for 1k/10k reads; ordered read targets met; golden tests pass.
+- **Done when:** a 1k or 10k read downloads only a small part of the model, not all of it; full ordered reads are faster, with no other case worse; golden tests pass.
 
 ### 5. Metadata changes — needs a team decision (M)
 
@@ -120,18 +151,25 @@ Small format changes. Readers support old and new for at least one minor version
 ### 6. Documentation and release
 
 - Update README, `docs/HOW_IT_WORKS.md` (remove tranche wording), `docs/CONFIGURATION.md`, `docs/BENCHMARK.md`.
-- Releases:
-  - **2.5.0** — workstreams 0–2 (no behaviour change).
-  - **2.6.0** — workstreams 3–4.
-  - **2.7.0** — workstream 5, if approved (reads old and new).
-- After each release: run `ersilia serve` with the isaura store on one narrow and one wide model; update `ersilia/ersilia/store/isaura.py` if the API changed.
+- **Final performance report:** after the last workstream, run the full benchmark one more time and generate the report across every stage (baseline → each workstream). It shows, case by case, how each stage changed speed, memory, data downloaded, requests and estimated AWS cost, and becomes the summary in `docs/BENCHMARK.md`.
+- **One release, when every workstream is done** and the "ready to publish" checklist is met. Users and ersilia upgrade once. The version is 3.0.0 if the public API changes, otherwise the next 2.x minor.
+- Before the release: run `ersilia serve` with the isaura store on one narrow and one wide model; update `ersilia/ersilia/store/isaura.py` if the API changed.
+
+## How we work until the release
+
+- All work goes onto the branch `perf/code-optimization`. Nothing is released from it until the end.
+- **One change per commit**, with a message that says what changed and why (e.g. "fix: CSV writer works on pyarrow 21"). Performance changes include their benchmark numbers in the message. The history must tell the story, because the final diff will be too big to review in one go.
+- **Merge `main` into the branch regularly** (weekly, or whenever `main` changes), so conflicts stay small. `main` is frozen except for urgent fixes.
+- **Exception for urgent bugs:** a small bug fix that users need now (for example `isaura read -o` on pyarrow 21) can also go to `main` as a 2.4.x patch release.
+- **Keep ersilia working:** `isaura.manage` stays importable with the old names after the module split, because ersilia imports from it. Run `ersilia serve` against the branch at the end of each workstream, not only before the release.
+- **Mark each workstream's end** with a git tag (`ws0-done`, `ws1-done`, …) and a full labelled benchmark run (`bench.py run --label <stage>`), so every stage in the final report points to a known commit.
 
 ## Order and links with the AWS migration
 
 ```
-0 Benchmark ─▶ 1 Tests ─▶ 2 Structure ─┬─▶ 3 Write path
-                                       ├─▶ 4 Read path
-                                       └─▶ 5 Metadata (if approved)
+0 Benchmark ─▶ 1 Tests ─▶ 2 Review & clean-up ─┬─▶ 3 Write path
+                                               ├─▶ 4 Read path
+                                               └─▶ 5 Metadata (if approved)
 ```
 
 - Workstream 2 tasks that the AWS migration needs (config without side effects, no hardcoded endpoints, exceptions instead of `sys.exit`, a health check that works on any S3) go first.
@@ -140,14 +178,14 @@ Small format changes. Readers support old and new for at least one minor version
 
 ## Verification
 
-- Benchmark re-run after each PR; final results against the 2.4.3 baseline in `docs/BENCHMARK.md`.
-- Golden round-trip tests pass on every PR.
+- Benchmark re-run after each performance change (the `quick` preset is enough), and a full labelled run at the end of each workstream; the final report compares every stage with the 2.4.3 baseline in `docs/BENCHMARK.md`.
+- Golden round-trip tests pass on every commit.
 - Data written by 2.4.3 is read correctly by the new version, and the other way round (for workstreams 0–4).
 - `ersilia serve` with the isaura store enabled works on one narrow and one wide model.
 
 ## Open questions
 
-- Targets: which numbers count as "done"?
+- Agree the "ready to publish" checklist above.
 - Keep, move to an extra, or remove the approximate search (NNS) code?
 - Approve the metadata changes in workstream 5?
 - Owners per workstream.
