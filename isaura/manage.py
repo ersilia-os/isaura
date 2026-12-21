@@ -236,8 +236,8 @@ class IsauraWriter:
   def _apply_column_types(self):
     """Resolve declared run_columns types for the schema and enforce the contract (once).
 
-    Raises RuntimeError on a column-contract mismatch (unless ISAURA_SKIP_COLUMN_CHECK);
-    falls back to inferred types (empty map) when run_columns.csv is unavailable.
+    Raises RuntimeError on a column-contract mismatch (unless ISAURA_SKIP_COLUMN_CHECK) and when
+    run_columns.csv is unavailable or declares an unknown type (unless ISAURA_ALLOW_INFERRED_TYPES).
     """
     if self.schema_cols and not self._types_resolved:
       self._types_resolved = True

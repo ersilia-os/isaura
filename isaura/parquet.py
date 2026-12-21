@@ -194,28 +194,49 @@ def build_typed_array(values, target_type):
     raise ValueError(f"failed to cast column to {target_type}: {e}") from e
 
 
+def env_flag(name):
+  """True when env var `name` is set to 1/true/yes (read at call time)."""
+  return os.getenv(name, "").strip().lower() in ("1", "true", "yes")
+
+
+_INFER_HINT = "set ISAURA_ALLOW_INFERRED_TYPES=1 to store inferred types instead (they may differ between batches)"
+
+
 def resolve_write_types(model_id, schema_cols):
   """Resolve {column_name: arrow type} for a write, enforcing the run_columns contract.
 
-  Fetches the model's run_columns.csv, validates the schema against it, and returns the
-  type map. On a column mismatch it raises RuntimeError (hard-fail) unless
-  ISAURA_SKIP_COLUMN_CHECK is set. If run_columns.csv is unavailable it logs loudly and
-  returns {} so the caller falls back to inferred types.
+  Raises RuntimeError on a column mismatch (unless ISAURA_SKIP_COLUMN_CHECK), and (C7) when
+  run_columns.csv cannot be fetched or declares an unknown type (unless ISAURA_ALLOW_INFERRED_TYPES).
   """
   from isaura.metadata import fetch_run_columns  # local import avoids any import-cycle risk
 
+  allow_inferred = env_flag("ISAURA_ALLOW_INFERRED_TYPES")
   run_columns = fetch_run_columns(model_id)
   if not run_columns:
-    logger.error(
-      f"[dtype] run_columns.csv unavailable for {model_id} — falling back to inferred types"
+    if not allow_inferred:
+      raise RuntimeError(
+        f"[dtype] {model_id}: run_columns.csv could not be fetched from GitHub, so the output types "
+        f"are unknown; retry later, or {_INFER_HINT}"
+      )
+    logger.warning(
+      f"[dtype] {model_id}: run_columns.csv unavailable — storing INFERRED types (ISAURA_ALLOW_INFERRED_TYPES set)"
     )
     return {}
   ok, msg = validate_columns(run_columns, schema_cols)
   if not ok:
-    if os.getenv("ISAURA_SKIP_COLUMN_CHECK", "").strip().lower() in ("1", "true", "yes"):
+    if env_flag("ISAURA_SKIP_COLUMN_CHECK"):
       logger.warning(f"[dtype] {model_id}: {msg} — proceeding (ISAURA_SKIP_COLUMN_CHECK set)")
     else:
       raise RuntimeError(f"[dtype] {model_id}: {msg}")
+  unknown = {c: t for c, t in run_columns.items() if c in schema_cols and arrow_type_for(t) is None}
+  if unknown:
+    found = ", ".join(f"{c}={t!r}" for c, t in list(unknown.items())[:5])
+    if not allow_inferred:
+      raise RuntimeError(
+        f"[dtype] {model_id}: run_columns.csv declares types isaura does not know ({found}); "
+        f"known types are {sorted(_DECLARED_ARROW_TYPES)}. Fix run_columns.csv, or {_INFER_HINT}"
+      )
+    logger.warning(f"[dtype] {model_id}: unknown declared types ({found}) stored as string (ISAURA_ALLOW_INFERRED_TYPES set)")
   types = resolve_column_types(run_columns, schema_cols)
   n_typed = sum(1 for t in types.values() if not pa.types.is_string(t))
   logger.debug(f"[dtype] {model_id}: applied run_columns types ({n_typed} numeric columns)")

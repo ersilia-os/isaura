@@ -52,6 +52,7 @@ os.environ.update({
   "NNS_ENDPOINT": "http://127.0.0.1:9",  # nothing listens: NNS calls fail fast and are logged
 })
 os.environ.pop("ISAURA_SKIP_COLUMN_CHECK", None)
+os.environ.pop("ISAURA_ALLOW_INFERRED_TYPES", None)
 
 import isaura.const as _const  # noqa: E402
 

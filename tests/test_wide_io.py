@@ -1230,6 +1230,7 @@ def test_writer_buffers_raw_rows_until_flush(monkeypatch):
   monkeypatch.setattr("isaura.manage.BloomIndex", FakeBloom)
   monkeypatch.setattr("isaura.manage.TrancheState", FakeChunkState)
   monkeypatch.setattr("isaura.manage.fetch_schema_from_github", lambda model_id: {"OutputDimension": 10})
+  monkeypatch.setattr("isaura.manage.resolve_write_types", lambda model_id, cols: {})  # C7: no GitHub
 
   writer = IsauraWriter(input_csv="unused.csv", model_id="m", model_version="v1", bucket="bucket")
   writer.max_rows = 2

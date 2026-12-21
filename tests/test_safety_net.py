@@ -738,6 +738,7 @@ def test_c6_wide_layout_comes_from_catalog_when_github_fails(project, monkeypatc
   pd.testing.assert_frame_equal(read(WIDE, v, b, query), before)
   with IsauraCopy(model_id=WIDE, model_version=v, bucket=b) as c:
     assert c._get_output_dimension() == 120
+  monkeypatch.setenv("ISAURA_ALLOW_INFERRED_TYPES", "1")  # C7: types need run_columns.csv, also down
   write(WIDE, v, b, wide_rows(range(5, 8)))  # a stored model is still writable
   assert full_catalog(store, b, WIDE, v)["output_dimension"] == 120
 
@@ -820,3 +821,49 @@ def test_c10_persist_chunk_upload_failure_aborts(project, monkeypatch, model, ro
     with IsauraCopy(model_id=model, model_version=v, bucket=b) as c:
       c.copy()
   assert not seen(store, LOCAL_PUB, model, v, [mol(i) for i in range(10)])
+
+
+# --- Types need run_columns.csv (C7) -------------------------------------------------------------
+def serve_run_columns(monkeypatch, run_columns_text):
+  """GitHub serves metadata as usual but this run_columns.csv text (None: fetch fails with a 503)."""
+  import isaura.metadata
+  from conftest import _fake_github_get, _Resp
+  from isaura.const import RUN_COLUMNS_FILE
+
+  def get(mid, file):
+    if file == RUN_COLUMNS_FILE:
+      return _Resp("busy", 503) if run_columns_text is None else _Resp(run_columns_text)
+    return _fake_github_get(mid, file)
+
+  monkeypatch.setattr(isaura.metadata, "_github_get", get)
+
+
+ODD_TYPES = "name,type,direction,description\nscore,float,,x\ncount,decimal,,x\nlabel,string,,x\n"
+
+
+@pytest.mark.parametrize("model,rows", KINDS)
+def test_c7_write_fails_and_stores_nothing_when_run_columns_unavailable(project, monkeypatch, model, rows):
+  b, v, store = project["bucket"], project["version"], project["store"]
+  serve_run_columns(monkeypatch, None)
+  with pytest.raises(RuntimeError, match="run_columns.csv could not be fetched.*ISAURA_ALLOW_INFERRED_TYPES"):
+    write(model, v, b, rows(range(5)))
+  assert list(store.list_keys(b, f"{get_base(model, v)}/")) == []
+
+
+def test_c7_unknown_declared_type_fails(project, monkeypatch):
+  b, v, store = project["bucket"], project["version"], project["store"]
+  serve_run_columns(monkeypatch, ODD_TYPES)
+  with pytest.raises(RuntimeError, match="count='decimal'"):
+    write(NARROW, v, b, narrow_rows(range(5)))
+  assert list(store.list_keys(b, f"{get_base(NARROW, v)}/")) == []
+
+
+@pytest.mark.parametrize("run_columns", [None, ODD_TYPES], ids=["unavailable", "unknown-type"])
+def test_c7_allow_inferred_types_restores_old_fallback(project, monkeypatch, run_columns):
+  b, v = project["bucket"], project["version"]
+  serve_run_columns(monkeypatch, run_columns)
+  warns = capture_warnings(monkeypatch)
+  monkeypatch.setenv("ISAURA_ALLOW_INFERRED_TYPES", "1")
+  write(NARROW, v, b, narrow_rows(range(5)))
+  assert list(read(NARROW, v, b, [mol(i) for i in range(5)])["input"]) == [mol(i) for i in range(5)]
+  assert any("ISAURA_ALLOW_INFERRED_TYPES set" in w for w in warns)

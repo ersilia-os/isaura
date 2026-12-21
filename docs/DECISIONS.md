@@ -176,7 +176,7 @@ wide model is treated as narrow: written with 2 M-row chunks and `index.json`, r
 **Change:** record the layout in `catalog.json` at write time and read it from there; GitHub only
 as a fallback; a failed fetch is an error. Behaviour change: yes, when GitHub fails.
 
-**C7. Without `run_columns.csv`, types are guessed per batch.** *Proposed.* A missing or rate-limited
+**C7. Without `run_columns.csv`, types are guessed per batch.** *Done* (writes fail when run_columns.csv cannot be fetched or declares an unknown type; ISAURA_ALLOW_INFERRED_TYPES=1 restores the old fallback with a warning; tests test_c7_*). A missing or rate-limited
 file logs an error and the write continues with inferred types, which can differ between batches,
 breaking K1. Unknown declared types become strings. **Change:** fail, with an explicit override.
 
