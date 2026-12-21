@@ -2,6 +2,7 @@ import csv, datetime, json, os, shutil, sqlite3, sys, time, uuid, pyarrow.parque
 from collections import defaultdict, Counter
 from contextlib import AbstractContextManager
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from botocore.exceptions import ClientError
 from rich.progress import (
   Progress,
   SpinnerColumn,
@@ -11,7 +12,7 @@ from rich.progress import (
   TimeElapsedColumn,
   TimeRemainingColumn,
 )
-from isaura.base import _BaseTransfer, BloomIndex, TrancheState, LocationSink, PendingKeys, molecule_keys, bucket_access, download_if_exists, build_location_index, scan_chunk_locations, read_complete_keys, MinioStore, DuckDBMinio, _S3RangeFile, upload_catalog_json, read_catalog, resolve_output_dimension, stored_columns, stored_schema
+from isaura.base import _BaseTransfer, BloomIndex, TrancheState, LocationSink, PendingKeys, molecule_keys, bucket_access, download_if_exists, build_location_index, drop_repeated_keys, scan_chunk_locations, read_complete_keys, MinioStore, DuckDBMinio, _S3RangeFile, upload_catalog_json, read_catalog, resolve_output_dimension, stored_columns, stored_schema
 from isaura.helpers import (
   ACCESS_FILE,
   BLOOM_FILENAME,
@@ -1135,8 +1136,8 @@ class IsauraMolRemover:
   """Removes specific molecules from a model's stored data in a bucket.
 
   Downloads each Parquet chunk, filters out the requested rows, and re-uploads
-  the modified chunks. Rebuilds the Bloom filter and JSON index from scratch,
-  and updates the per-model access.json and catalog.json.
+  the modified chunks. Rebuilds the Bloom filter and indexes from the surviving
+  chunk files, and updates the per-model access.json and catalog.json.
 
   Args:
       model_id: Ersilia model identifier.
@@ -1181,7 +1182,7 @@ class IsauraMolRemover:
     return sorted(keys, key=_idx)
 
   def _rewrite_chunk(self, chunk_key, to_remove):
-    """Download a chunk, filter out to_remove rows, re-upload (or delete if empty).
+    """Download a chunk, filter out to_remove rows, re-upload (or delete if empty). Errors raise (C9).
 
     Returns:
         Tuple of (rows_before, rows_after).
@@ -1228,9 +1229,6 @@ class IsauraMolRemover:
         self.store.upload_file(local_out, self.bucket, chunk_key)
         logger.debug(f"[remove] rewrote chunk {chunk_key}: {rows_before}→{rows_after} rows")
       return (rows_before, rows_after)
-    except Exception as e:
-      logger.error(f"[remove] chunk {chunk_key}: {e}")
-      return (0, 0)
     finally:
       for f in [local, local_out]:
         try:
@@ -1238,13 +1236,19 @@ class IsauraMolRemover:
         except Exception:
           pass
 
+  def _has_file(self, name):
+    """Whether {base}/name exists; only a 404 means absent (other errors raise)."""
+    try:
+      self.store.client.head_object(Bucket=self.bucket, Key=f"{self.base_prefix}/{name}")
+      return True
+    except ClientError as e:
+      if e.response.get("Error", {}).get("Code") in ("404", "NoSuchKey", "NotFound"):
+        return False
+      raise
+
   def _has_index_sqlite(self):
     """Return True if this model has an index.sqlite in the bucket."""
-    try:
-      self.store.client.head_object(Bucket=self.bucket, Key=f"{self.base_prefix}/{INDEX_SQLITE_FILE}")
-      return True
-    except Exception:
-      return False
+    return self._has_file(INDEX_SQLITE_FILE)
 
   def _delete_index_sqlite(self):
     """Drop index.sqlite (readers then fall back to a full scan)."""
@@ -1287,18 +1291,14 @@ class IsauraMolRemover:
       sys.exit(1)
     to_remove = set(to_remove_list)
 
-    bi = BloomIndex(self.store, self.bucket, self.base_prefix, self.tmpdir)
-    # New-style wide models have no JSON index (only index.sqlite); membership then comes
-    # from the bloom filter, and the bloom + index.sqlite are rebuilt from the rewritten
-    # chunks below. Legacy/narrow models keep using the JSON index unchanged.
-    has_json_index = bool(bi.index)
-    if has_json_index:
-      actually_present = to_remove & set(bi.index.keys())
-    else:
-      if len(bi.sbf) == 0:
-        logger.error(f"No index found for {self.model_id}/{self.model_version} in {self.bucket}.")
-        sys.exit(1)
-      actually_present = {k for k in to_remove if bi.seen(k)}
+    # C9: membership from the Bloom filter for every model (wide writers stopped updating index.json).
+    bi = BloomIndex(self.store, self.bucket, self.base_prefix, self.tmpdir, load_index=False)
+    if len(bi.sbf) == 0:
+      logger.error(f"No index found for {self.model_id}/{self.model_version} in {self.bucket}.")
+      sys.exit(1)
+    has_json_index = self._has_file(INDEX_FILE)
+    had_index_sqlite = self._has_index_sqlite()
+    actually_present = {k for k in to_remove if bi.seen(k)}
     n_not_found = len(to_remove) - len(actually_present)
 
     if not actually_present:
@@ -1310,6 +1310,7 @@ class IsauraMolRemover:
       sys.exit(1)
 
     total_removed = 0
+    failed = []
     progress = None
     task_id = None
     try:
@@ -1329,56 +1330,49 @@ class IsauraMolRemover:
           total=len(chunk_keys),
         )
       for key in chunk_keys:
-        rows_before, rows_after = self._rewrite_chunk(key, actually_present)
-        total_removed += rows_before - rows_after
+        try:
+          rows_before, rows_after = self._rewrite_chunk(key, actually_present)
+          total_removed += rows_before - rows_after
+        except Exception as e:
+          logger.error(f"[remove] chunk {key}: {e}")
+          failed.append((key, e))
         if progress is not None and task_id is not None:
           progress.advance(task_id, 1)
     finally:
       if progress is not None:
         progress.__exit__(None, None, None)
+    if failed:  # C9: leave the filter, indexes, access.json and catalog untouched; a re-run finishes
+      raise RuntimeError(
+        f"[remove] {len(failed)} of {len(chunk_keys)} chunk(s) could not be rewritten "
+        f"(first: {failed[0][0]}: {failed[0][1]}); the Bloom filter and indexes were left unchanged, "
+        "so the molecules still count as stored. Re-run remove to finish."
+      )
 
     from pybloom_live import ScalableBloomFilter
 
-    def _rebuild_bloom(keys):
-      keys = list(keys)
-      sbf = ScalableBloomFilter(
-        mode=ScalableBloomFilter.SMALL_SET_GROWTH,
-        initial_capacity=max(1000000, len(keys)),
-        error_rate=1e-14,
+    # C9: rebuild the filter and indexes from the surviving chunk files, one location per key.
+    sink = scan_chunk_locations(self.store, self.bucket, self.base_prefix, self.tmpdir)
+    try:
+      sink._drain()
+      drop_repeated_keys(sink.conn)
+      remaining_keys = [r[0] for r in sink.conn.execute("SELECT key FROM loc")]
+      entries = len(remaining_keys)
+      bi.sbf = ScalableBloomFilter(
+        mode=ScalableBloomFilter.SMALL_SET_GROWTH, initial_capacity=max(1000000, entries), error_rate=1e-14
       )
-      for k in keys:
-        sbf.add(k)
-      return sbf, len(keys)
-
-    if has_json_index:
-      for k in actually_present:
-        bi.index.pop(k, None)
-      bi.sbf, entries = _rebuild_bloom(bi.index.keys())
+      for k in remaining_keys:
+        bi.sbf.add(k)
+      # index.json values are dummy [1, 1] coordinates (narrow keeps the file; nothing reads them).
+      bi.index = dict.fromkeys(remaining_keys, [1, 1]) if has_json_index else None
+      del remaining_keys
       bi._added = 1
-      bi.persist()  # writes bloom + index.json
-      # Legacy models can also carry a backfilled index.sqlite; the chunk rewrite shifted its
-      # row-group locations, so rebuild it from the surviving chunks (stale = silent misses).
-      if self._has_index_sqlite():
-        sink = scan_chunk_locations(self.store, self.bucket, self.base_prefix, self.tmpdir)
-        if sink.count:
+      bi.persist()  # bloom (+ index.json when the model has one)
+      if had_index_sqlite or not has_json_index:
+        if entries > 0:
           build_location_index(sink, self.store, self.bucket, self.base_prefix, replace=True)
         else:
           self._delete_index_sqlite()
-        sink.close()
-    else:
-      # Rebuild bloom + index.sqlite from the ACTUAL surviving chunks (locations shifted
-      # when rows were removed). Set index=None so persist() never re-creates a JSON index.
-      sink = scan_chunk_locations(self.store, self.bucket, self.base_prefix, self.tmpdir)
-      sink._drain()
-      remaining_keys = [r[0] for r in sink.conn.execute("SELECT key FROM loc")]
-      bi.sbf, entries = _rebuild_bloom(remaining_keys)
-      bi.index = None
-      bi._added = 1
-      bi.persist()  # writes bloom only
-      if entries > 0:
-        build_location_index(sink, self.store, self.bucket, self.base_prefix, replace=True)  # finalizes + uploads
-      else:
-        self._delete_index_sqlite()
+    finally:
       sink.close()
 
     self._update_access_json(actually_present)

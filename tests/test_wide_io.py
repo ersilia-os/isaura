@@ -1793,3 +1793,25 @@ def test_c8_resolve_copy_types_prefers_stored_schema(monkeypatch):
   schema = pa.schema([("key", pa.string()), ("smiles", pa.string()), ("count", pa.int32())])
   assert resolve_copy_types("eosTEST", df)["count"] == pa.float64()
   assert resolve_copy_types("eosTEST", df, schema)["count"] == pa.int32()
+
+
+class _FailChunkStore(LocalStore):
+  def download_file(self, bucket, key, local):
+    if key.endswith("chunk_2.parquet"):
+      raise OSError("simulated download failure")
+    return super().download_file(bucket, key, local)
+
+
+def test_c9_scan_chunk_locations_raises_on_unreadable_chunk(tmp_path):
+  from isaura.base import scan_chunk_locations
+  base = "m/v1/tranches"
+  for i, cols in ((1, {"input": ["a", "b"]}), (2, {"input": ["c"]}), (3, {"other": ["x"]})):
+    p = tmp_path / f"c{i}.parquet"
+    pq.write_table(pa.table(cols), str(p))
+    LocalStore(str(tmp_path / "s3")).upload_file(str(p), "bucket", f"{base}/data/chunk_{i}.parquet")
+  sink = scan_chunk_locations(LocalStore(str(tmp_path / "s3")), "bucket", base, str(tmp_path))
+  sink._drain()
+  assert sorted(sink.conn.execute("SELECT key, chunk FROM loc")) == [("a", 1), ("b", 1), ("c", 2)]  # no key col: skipped
+  sink.close()
+  with pytest.raises(OSError, match="simulated"):
+    scan_chunk_locations(_FailChunkStore(str(tmp_path / "s3")), "bucket", base, str(tmp_path))

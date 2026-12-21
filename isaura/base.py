@@ -848,26 +848,29 @@ def scan_chunk_locations(store, bucket, base, tmpdir, key_cols=_INPUT_C, only=No
   models. Bounded RAM — one chunk file + one string column at a time. `only`: chunk indices
   to scan (default all). Returns the sink."""
   sink = LocationSink(os.path.join(tmpdir, f"rescan_{uuid.uuid4().hex}.sqlite"))
-  for cidx, okey in sorted(chunk_files(store, bucket, base).items()):
-    if only is not None and cidx not in only:
-      continue
-    local = os.path.join(tmpdir, f"rescan_{uuid.uuid4().hex}.parquet")
-    try:
-      store.download_file(bucket, okey, local)
-      pf = pq.ParquetFile(local)
-      kc = next((c for c in key_cols if c in pf.schema_arrow.names), None)
-      if kc is None:
+  try:
+    for cidx, okey in sorted(chunk_files(store, bucket, base).items()):
+      if only is not None and cidx not in only:
         continue
-      for rg in range(pf.metadata.num_row_groups):
-        col = pf.read_row_group(rg, columns=[kc]).column(kc).to_pylist()
-        sink.add(col, cidx, [rg] * len(col))
-    except Exception as e:
-      logger.warning(f"[rescan] skip {okey}: {e}")
-    finally:
-      try:
-        os.remove(local)
-      except Exception:
-        pass
+      local = os.path.join(tmpdir, f"rescan_{uuid.uuid4().hex}.parquet")
+      try:  # C9: a download or read error raises; an index missing a chunk is silently wrong
+        store.download_file(bucket, okey, local)
+        pf = pq.ParquetFile(local)
+        kc = next((c for c in key_cols if c in pf.schema_arrow.names), None)
+        if kc is None:
+          logger.warning(f"[rescan] skip {okey}: no {'/'.join(key_cols)} column")
+          continue
+        for rg in range(pf.metadata.num_row_groups):
+          col = pf.read_row_group(rg, columns=[kc]).column(kc).to_pylist()
+          sink.add(col, cidx, [rg] * len(col))
+      finally:
+        try:
+          os.remove(local)
+        except Exception:
+          pass
+  except BaseException:
+    sink.close()
+    raise
   return sink
 
 

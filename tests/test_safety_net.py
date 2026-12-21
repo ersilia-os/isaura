@@ -942,3 +942,84 @@ def test_k8_persist_merges_into_the_canonical_index(project):
       c.copy()
   stored, truth = index_locations(store, LOCAL_PUB, WIDE, v)
   assert stored == truth and set(stored) == {mol(i) for i in range(15)}
+
+
+# --- remove rebuilds from the chunk files (C9) ---------------------------------------------------
+def remove_mols(model, v, b, ids, tmp_path):
+  csv_path = tmp_path / f"remove_{uuid.uuid4().hex[:6]}.csv"
+  pd.DataFrame({"input": [mol(i) for i in ids]}).to_csv(csv_path, index=False)
+  with IsauraMolRemover(model_id=model, model_version=v, bucket=b, input_csv=str(csv_path)) as r:
+    return r.remove(show_progress=False)
+
+
+def stored_json_index(store, bucket, model, version):
+  with tempfile.TemporaryDirectory() as d:
+    local = os.path.join(d, "index.json")
+    store.download_file(bucket, f"{get_base(model, version)}/index.json", local)
+    with open(local) as f:
+      return json.load(f)
+
+
+def chunk_keys(store, bucket, model, version):
+  return sorted(o["Key"] for o in store.list_keys(bucket, f"{get_base(model, version)}/") if o["Key"].endswith(".parquet"))
+
+
+def test_c9_remove_keeps_molecules_missing_from_a_stale_index_json(project, tmp_path):
+  # A wide model with a pre-W4 index.json: molecules written since are not in it.
+  b, v, store = project["bucket"], project["version"], project["store"]
+  write(WIDE, v, b, wide_rows(range(10)))
+  with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+    json.dump({mol(i): [1, 1] for i in range(10)}, f)
+  store.upload_file(f.name, b, f"{get_base(WIDE, v)}/index.json")
+  os.remove(f.name)
+  write(WIDE, v, b, wide_rows(range(10, 20)))
+  assert remove_mols(WIDE, v, b, [2, 12], tmp_path) == (2, 0)
+  survivors = [mol(i) for i in range(20) if i not in (2, 12)]
+  assert seen(store, b, WIDE, v, [mol(i) for i in range(20)]) == set(survivors)
+  assert stored_json_index(store, b, WIDE, v) == dict.fromkeys(survivors, [1, 1])
+  assert stored_index_keys(store, b, WIDE, v) == set(survivors)
+  assert catalog_entries(store, b, WIDE, v) == 18
+  assert list(read(WIDE, v, b, survivors)["input"]) == survivors
+
+
+@pytest.mark.parametrize("model,rows", KINDS)
+def test_c9_failed_chunk_rewrite_aborts_before_touching_indexes(project, monkeypatch, tmp_path, model, rows):
+  b, v, store = project["bucket"], project["version"], project["store"]
+  write(model, v, b, rows(range(10)))
+  write(model, v, b, rows(range(10, 20)))
+  chunks = chunk_keys(store, b, model, v)
+  assert len(chunks) == 2
+  base = get_base(model, v)
+  meta = [f"{base}/{n}" for n in ("bloom.pkl", CATALOG_FILE, ACCESS_FILE, "index.json", "index.sqlite")]
+  meta = [k for k in meta if any(o["Key"] == k for o in store.list_keys(b, f"{base}/"))]
+  before = {k: stored_bytes(store, b, k) for k in meta}
+  heal = fail_uploads(monkeypatch, os.path.basename(chunks[1]))
+  with pytest.raises(RuntimeError, match="could not be rewritten"):
+    remove_mols(model, v, b, [2, 12], tmp_path)
+  assert {k: stored_bytes(store, b, k) for k in meta} == before
+  heal()
+  assert remove_mols(model, v, b, [2, 12], tmp_path) == (1, 0)  # MOL0002 was already gone
+  survivors = [mol(i) for i in range(20) if i not in (2, 12)]
+  assert seen(store, b, model, v, [mol(i) for i in range(20)]) == set(survivors)
+  assert catalog_entries(store, b, model, v) == 18
+  assert list(read(model, v, b, survivors)["input"]) == survivors
+
+
+@pytest.mark.parametrize("model,rows", KINDS)
+def test_c9_remove_rebuilds_index_with_repeated_rows(project, tmp_path, model, rows):
+  import pyarrow.parquet as pq
+
+  b, v, store = project["bucket"], project["version"], project["store"]
+  write(model, v, b, rows(range(5)))
+  chunk = chunk_keys(store, b, model, v)[0]
+  with tempfile.TemporaryDirectory() as d:  # a second chunk holding another copy of MOL0001
+    local = os.path.join(d, "c.parquet")
+    store.download_file(b, chunk, local)
+    t = pq.read_table(local)
+    pq.write_table(t.filter(pd.Series(t.column("input").to_pylist()).eq(mol(1)).to_numpy()), local)
+    store.upload_file(local, b, chunk.replace("chunk_1.parquet", "chunk_9.parquet"))
+  assert remove_mols(model, v, b, [3], tmp_path) == (1, 0)
+  survivors = [mol(i) for i in (0, 1, 2, 4)]
+  assert stored_index_keys(store, b, model, v) == set(survivors)
+  assert catalog_entries(store, b, model, v) == 4
+  assert list(read(model, v, b, survivors)["input"]) == survivors

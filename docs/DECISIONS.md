@@ -184,7 +184,7 @@ breaking K1. Unknown declared types become strings. **Change:** fail, with an ex
 from the pandas frame, where an int32 column with nulls is already float64
 ([parquet.py:252](../isaura/parquet.py#L252)). **Change:** take types from the Parquet schema.
 
-**C9. `remove` can rebuild an incomplete Bloom filter.** *Proposed.* For models with an `index.json`,
+**C9. `remove` can rebuild an incomplete Bloom filter.** *Done* (remove takes membership from the Bloom filter and rebuilds filter, index.json (if present) and index.sqlite from the surviving chunks; a failed chunk rewrite aborts before any index changes; repeated keys de-duplicated; scan errors raise; tests test_c9_*). For models with an `index.json`,
 membership and the rebuilt filter come from `index.json`, which wide writers stopped updating in
 workstream 4; molecules written since are dropped from the filter. A chunk that fails to rewrite or
 scan is skipped, yet the molecules are removed from the index. Models with repeated rows crash the
