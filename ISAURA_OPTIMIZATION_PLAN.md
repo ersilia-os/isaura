@@ -87,19 +87,24 @@ The suite already covers a lot (84 tests, e.g. reorder with duplicates and all-m
 - `push` merge: two pushes of different molecules to the same remote model keep both.
 - Run `ruff check` and the unit tests in CI on every push and PR, including pushes to `perf/code-optimization` (today CI runs integration tests only).
 - Note: `test_writer_buffers_raw_rows_until_flush` pins today's row-dict buffer and will be rewritten in workstream 3.
-- **Done when:** all of the above pass on 2.4.3 unchanged.
+- **Done when:** all of the above pass on 2.4.4 unchanged.
+
+**Status:** tests written in `tests/test_safety_net.py` (golden files in `tests/golden/`, regenerate with `ISAURA_UPDATE_GOLDEN=1`). `tests/conftest.py` now runs every test session against a throwaway MinIO in docker, with an empty home folder, so tests never read `~/.isaura/.env` and can never reach the real store. Two-machine push is a strict `xfail` (known issue below). CI runs on every push and PR; ruff is report-only until workstream 2 clears the 46 existing warnings, then becomes blocking. Locally, 4 tests fail on pyarrow 21 because of the `read -o` bug below; CI installs a newer pyarrow and passes.
 
 ### 2. Code review, decision record and clean-up (L) — no behaviour change except bug fixes
 
 **Review first.** Go through the code one module at a time. For each design choice that looks odd, decide whether to keep it, change it or remove it. Record the decision and the reason in `docs/DECISIONS.md` (one short entry each). This record is the documentation the original developer did not leave, and it feeds workstreams 3–5.
 
 Known issues found so far (fix each, or record why it stays):
-- **Push can make a remote model unreadable (data integrity, urgent).** Every write replaces `index.sqlite` with only the molecules of that write session. This is deliberate, per the docstring of `build_location_index` ([base.py:573](isaura/base.py#L573)): reads fall back to scanning the files. But `push` treats `index.sqlite` as the complete molecule list and builds the remote Bloom filter from it. Measured in the benchmark: after one full write plus 20 small writes (the ersilia pattern), `push` left a remote Bloom filter with 1,000 molecules instead of 1,375,109, and reading 1,000 stored molecules from that remote copy failed with "inputs not indexed". All the data files are there; only the index and Bloom filter are wrong. Remote models pushed after more than one write session may be affected and should be checked.
+- **Fixed in 2.4.4 (PR #37). Push could make a remote model unreadable.** Every write replaces `index.sqlite` with only the molecules of that write session. This is deliberate, per the docstring of `build_location_index` ([base.py:573](isaura/base.py#L573)): reads fall back to scanning the files. But `push` treats `index.sqlite` as the complete molecule list and builds the remote Bloom filter from it. Measured in the benchmark: after one full write plus 20 small writes (the ersilia pattern), `push` left a remote Bloom filter with 1,000 molecules instead of 1,375,109, and reading 1,000 stored molecules from that remote copy failed with "inputs not indexed". All the data files were there; only the index and Bloom filter were wrong. 2.4.4 makes `push` and `inspect` rebuild the molecule list from the data files when `index.sqlite` is partial (regression test: `test_push_and_inspect_see_every_key_when_index_is_partial`). Writes still leave a partial index by design: decide in the review whether to keep that.
 - `isaura read -o` fails on pyarrow 21, which `pyproject.toml` allows: `StreamingCsvSink` passes `quoting_header`, which only pyarrow 22+ accepts ([progress.py:46](isaura/progress.py#L46)).
 - `push` writes to buckets named `isaura-public` / `isaura-private` whatever the configuration says ([manage.py](isaura/manage.py), `IsauraPush.push`).
+- `push` copies chunk files by name. If two machines each hold a `chunk_1` for the same model and both push, the second overwrites the first on the cloud, while the merged Bloom filter still claims both sets of molecules. Pinned by the strict `xfail` test `test_pushes_from_two_machines_keep_both`.
+- When the Bloom filter says a molecule is stored but its row is missing, reads fail silently: the narrow path returns an empty table and the wide path returns blank rows, with no error (seen in the two-machine test).
+- A read that includes a molecule the store does not have exits with an error (`SystemExit`, "inputs not indexed"). "What must not change" below says reads return a blank row for such molecules. Decide which is intended and make code and docs agree.
+- An integer output column with blanks comes back from a read as `float64` (pandas cannot hold blanks in a plain integer column). Record whether that is acceptable or whether reads should use pandas' nullable `Int32`.
 - The version differs between `pyproject.toml` (2.4.3), the CLI banner and the installed package metadata (2.0.1).
 - The Bloom filter checkpoint (every 50,000 molecules, [base.py:460](isaura/base.py#L460)) is uploaded before the rows it covers. If a write or pull crashes midway, the store claims molecules it never wrote, and the next run skips them as duplicates.
-- The remote `eos8a4x/v1` stores 5 duplicate rows (1,355,114 rows for 1,355,109 molecules).
 - `access.json` is about 129 MB per model on the remote, larger than the data of `eos5axz` (see workstream 5, item 2).
 
 **Then clean up:**
@@ -154,6 +159,19 @@ Small format changes. Readers support old and new for at least one minor version
 - **Final performance report:** after the last workstream, run the full benchmark one more time and generate the report across every stage (baseline → each workstream). It shows, case by case, how each stage changed speed, memory, data downloaded, requests and estimated AWS cost, and becomes the summary in `docs/BENCHMARK.md`.
 - **One release, when every workstream is done** and the "ready to publish" checklist is met. Users and ersilia upgrade once. The version is 3.0.0 if the public API changes, otherwise the next 2.x minor.
 - Before the release: run `ersilia serve` with the isaura store on one narrow and one wide model; update `ersilia/ersilia/store/isaura.py` if the API changed.
+
+## Data clean-up on the remote store (after the code work)
+
+A read-only scan of all 219 model versions on the remote store (2026-12-21) found no damage from the push bug fixed in 2.4.4: in every model, all sampled molecules were in the Bloom filter. It found models that store some molecules more than once. Reads still work, but they download 2–2.7 times more data than needed and may return a molecule's row twice. Clean these up once the code work is done, with the fixed tools, and only with explicit approval (it writes to the remote):
+
+| Model | Rows stored | Molecules | Notes |
+|---|---|---|---|
+| eos3e6s/v1 | 3,609,340 | 1,355,109 | 2.7× |
+| eos2egp/v1 | 2,700,223 | 1,355,109 | 2.0× |
+| eos59rr/v1 | 2,563,636 | 1,355,109 | 1.9×; 1,241 chunk files |
+| eos9ym3/v1 | 2,450,245 | 1,355,109 | 1.8×; one of the batch CSVs with broken headers |
+| eos9ivc/v2 | 1,355,122 | 1,355,109 | 13 duplicates; molecule column is named `smiles` |
+| eos8a4x/v1 | 1,355,114 | 1,355,109 | 5 duplicates |
 
 ## How we work until the release
 
