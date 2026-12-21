@@ -11,7 +11,7 @@ from rich.progress import (
   TimeElapsedColumn,
   TimeRemainingColumn,
 )
-from isaura.base import _BaseTransfer, BloomIndex, TrancheState, LocationSink, build_location_index, scan_chunk_locations, read_index_keys, MinioStore, DuckDBMinio, _S3RangeFile, upload_catalog_json
+from isaura.base import _BaseTransfer, BloomIndex, TrancheState, LocationSink, build_location_index, scan_chunk_locations, read_complete_keys, MinioStore, DuckDBMinio, _S3RangeFile, upload_catalog_json
 from isaura.helpers import (
   ACCESS_FILE,
   BLOOM_FILENAME,
@@ -1552,8 +1552,8 @@ class IsauraPush:
     """Load cloud bloom+index, merge local entries in, persist back to cloud. Returns (entries, chunks)."""
     base = get_base(self.model_id, self.model_version)
     # New-style wide models have index.sqlite; use its keys + load_index=False (skip the
-    # legacy cloud index.json download). read_index_keys returns None when absent.
-    local_keys = read_index_keys(local_store, src_bucket, base, tmpdir)
+    # legacy cloud index.json download). Keys come back as None when there is no index.sqlite.
+    local_keys, rebuilt = read_complete_keys(local_store, src_bucket, base, tmpdir)
     if local_keys is not None:
       cloud_bi = BloomIndex(cloud_store, dst_bucket, base, os.path.join(tmpdir, "cloud"), load_index=False)
       for k in local_keys:
@@ -1561,6 +1561,10 @@ class IsauraPush:
       cloud_bi._added = 1
       cloud_bi.persist()
       merged_entries = len(cloud_bi.sbf)
+      if rebuilt is not None:
+        # The relayed index.sqlite covered only the last local write; replace it with the complete one.
+        build_location_index(rebuilt, cloud_store, dst_bucket, base)
+        rebuilt.close()
     else:
       # Legacy/narrow: merge the JSON index + bloom.
       cloud_bi = BloomIndex(cloud_store, dst_bucket, base, os.path.join(tmpdir, "cloud"))
@@ -1814,7 +1818,9 @@ class IsauraInspect:
     j = self.get_json(bucket, get_idx_key(base), max_bytes=10**18)
     if j:
       return j
-    keys = read_index_keys(self._clients(bucket)[0], bucket, base, self._tmp())
+    keys, rebuilt = read_complete_keys(self._clients(bucket)[0], bucket, base, self._tmp())
+    if rebuilt is not None:
+      rebuilt.close()
     return {k: True for k in keys} if keys else {}
 
   def load_metadata(self, bucket, model_id, model_version):
