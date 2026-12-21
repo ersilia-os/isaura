@@ -11,7 +11,7 @@ from rich.progress import (
   TimeElapsedColumn,
   TimeRemainingColumn,
 )
-from isaura.base import _BaseTransfer, BloomIndex, TrancheState, LocationSink, PendingKeys, molecule_keys, bucket_access, download_if_exists, build_location_index, scan_chunk_locations, read_complete_keys, MinioStore, DuckDBMinio, _S3RangeFile, upload_catalog_json, read_catalog, resolve_output_dimension, stored_columns
+from isaura.base import _BaseTransfer, BloomIndex, TrancheState, LocationSink, PendingKeys, molecule_keys, bucket_access, download_if_exists, build_location_index, scan_chunk_locations, read_complete_keys, MinioStore, DuckDBMinio, _S3RangeFile, upload_catalog_json, read_catalog, resolve_output_dimension, stored_columns, stored_schema
 from isaura.helpers import (
   ACCESS_FILE,
   BLOOM_FILENAME,
@@ -1440,7 +1440,7 @@ class IsauraPull(_BaseTransfer):
       stored = set(wanted) - unstored
       console.print(f"[green]✓[/green] {len(stored):,} of {len(set(wanted)):,} found in cloud index")
       fetch_t0 = time.time()
-      added, _ = self._pull_batched(r.read_batched(ordered=False))
+      added, _ = self._pull_batched(r.read_batched(ordered=False), stored_schema(r.store, r.bucket, r.base))
       already = len(stored) - added  # C11: count this run's molecules, not the local total
       already_str = f", {already:,} already local" if already > 0 else ""
       console.print(f"[green]✓[/green] {added:,} molecules added locally{already_str} ({time.time() - fetch_t0:.1f}s)")

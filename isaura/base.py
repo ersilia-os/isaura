@@ -691,8 +691,8 @@ def _catalog_entries(store, bucket, base, tmpdir):
     return None
 
 
-def stored_columns(store, bucket, base):
-  """Column names of one stored chunk, read from its footer only; None if there is no readable chunk."""
+def stored_schema(store, bucket, base):
+  """Arrow schema of one stored chunk, read from its footer only; None if there is no readable chunk."""
   try:
     obj = next(
       (o for o in store.list_keys(bucket, f"{hive_prefix(base.strip('/'))}/")
@@ -700,10 +700,16 @@ def stored_columns(store, bucket, base):
     )
     if obj is None:
       return None
-    return list(pq.ParquetFile(_S3RangeFile(store.client, bucket, obj["Key"], size=obj["Size"])).schema_arrow.names)
+    return pq.ParquetFile(_S3RangeFile(store.client, bucket, obj["Key"], size=obj["Size"])).schema_arrow
   except Exception as e:
     logger.debug(f"[schema] could not read a chunk footer under {bucket}/{base}: {e}")
     return None
+
+
+def stored_columns(store, bucket, base):
+  """Column names of one stored chunk (footer only), or None."""
+  schema = stored_schema(store, bucket, base)
+  return None if schema is None else list(schema.names)
 
 
 def resolve_output_dimension(store, bucket, base, tmpdir, github, required=False):
@@ -1359,9 +1365,12 @@ class _SinkWriter:
       tmpdir: Local directory for temporary files.
       max_rows: Buffer size before an automatic flush. Defaults to MAX_ROWS.
       output_dimension: Number of output columns, used to tune Parquet settings.
+      source_schema: Arrow schema of the stored rows being copied (keeps their column types).
   """
 
-  def __init__(self, store, bucket, model_id, model_version, tmpdir, max_rows=None, output_dimension=None):
+  def __init__(
+    self, store, bucket, model_id, model_version, tmpdir, max_rows=None, output_dimension=None, source_schema=None
+  ):
     self.store = store
     self.bucket = bucket
     self.model_id = model_id
@@ -1373,6 +1382,7 @@ class _SinkWriter:
     os.makedirs(self.tmpdir)
     self.max_rows = int(max_rows or MAX_ROWS)
     self.output_dimension = output_dimension
+    self.source_schema = source_schema  # C8: stored types of the rows being copied
     self.store.ensure_bucket(self.bucket)
     # W4: wide models track molecules via index.sqlite + bloom, not the JSON index — skip
     # loading/writing it (saves ~300 MB RAM on wide writes/pulls). Narrow keeps the JSON index.
@@ -1409,7 +1419,7 @@ class _SinkWriter:
         self.schema_cols = list(df.columns)
         # pull/copy re-write already-stored rows: keep source types exactly, heal only
         # numeric-as-text losslessly; the run_columns contract is for new ingestions only.
-        self.chunk_state.column_types = resolve_copy_types(self.model_id, df)
+        self.chunk_state.column_types = resolve_copy_types(self.model_id, df, self.source_schema)
       col, inputs = molecule_keys(df)
       non_blank = inputs != ""
       sbf, pending = self.bi.sbf, self.pending
@@ -1776,11 +1786,12 @@ class _BaseTransfer:
     logger.debug(f"[pull] done rows={tp} elapsed={time.time() - t0:.1f}s rss={rss_mb():.0f}MB")
     return (tp, tu)
 
-  def _pull_batched(self, chunks):
+  def _pull_batched(self, chunks, source_schema=None):
     """Write an iterable of DataFrames to the local bucket and register with the NNS service.
 
     Args:
         chunks: Iterable of DataFrames, each with an "input" column.
+        source_schema: Arrow schema of the source chunks, so column types are kept (C8).
 
     Returns:
         Tuple of (molecules_added_this_run, 0).
@@ -1794,6 +1805,7 @@ class _BaseTransfer:
       self.tmpdir,
       max_rows=self._chunk_row_limit(),
       output_dimension=self._get_output_dimension(),
+      source_schema=source_schema,
     )
     access = bucket_access(self.store, self.bucket, self.tmpdir)  # fail before writing anything
     tp = 0
@@ -1882,6 +1894,7 @@ class _BaseTransfer:
     logger.info(f"[copy] inputs={len(all_wanted)} rss={rss_mb():.0f}MB")
     has_priv = any((v == "priv" for v in route.values()))
     has_pub = any((v == "pub" for v in route.values()))
+    schema = stored_schema(self.store, self.bucket, self.tranches)
     w_priv = (
       _SinkWriter(
         self.store,
@@ -1891,6 +1904,7 @@ class _BaseTransfer:
         self.tmpdir_sinkw,
         max_rows=self._chunk_row_limit(),
         output_dimension=self._get_output_dimension(),
+        source_schema=schema,
       )
       if has_priv
       else None
@@ -1904,6 +1918,7 @@ class _BaseTransfer:
         self.tmpdir_sinkw,
         max_rows=self._chunk_row_limit(),
         output_dimension=self._get_output_dimension(),
+        source_schema=schema,
       )
       if has_pub
       else None

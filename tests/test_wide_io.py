@@ -1783,3 +1783,12 @@ def test_c6_github_requests_have_a_timeout(monkeypatch):
   monkeypatch.setattr(isaura.metadata.requests, "get", lambda url, **kw: seen.update(kw))
   isaura.metadata._github_get("eosx", "metadata.json")
   assert seen.get("timeout")
+
+
+def test_c8_resolve_copy_types_prefers_stored_schema(monkeypatch):
+  from isaura.parquet import resolve_copy_types
+  _no_run_columns(monkeypatch)
+  df = pd.DataFrame({"key": ["k", "j"], "input": ["C", "N"], "count": [3.0, float("nan")]})
+  schema = pa.schema([("key", pa.string()), ("smiles", pa.string()), ("count", pa.int32())])
+  assert resolve_copy_types("eosTEST", df)["count"] == pa.float64()
+  assert resolve_copy_types("eosTEST", df, schema)["count"] == pa.int32()

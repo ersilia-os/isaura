@@ -757,3 +757,24 @@ def test_c6_new_model_write_fails_without_github_metadata(project, monkeypatch):
   with pytest.raises(RuntimeError, match="no usable metadata.*HTTP 404"):
     write(WIDE, v, b, wide_rows(range(3)))
   assert list(store.list_keys(b, f"{get_base(WIDE, v)}/")) == []
+
+
+# --- Copy keeps stored types (C8) ---------------------------------------------------------------
+def chunk_type(store, bucket, model, version, col):
+  from isaura.base import stored_schema
+
+  return str(stored_schema(store, bucket, get_base(model, version)).field(col).type)
+
+
+def test_c8_persist_and_pull_keep_integer_column_with_blanks_as_int32(project, monkeypatch, tmp_path):
+  b, v, store = project["bucket"], project["version"], project["store"]
+  write(NARROW, v, b, narrow_rows(range(20)))  # count is blank for MOL0004 and MOL0017
+  assert chunk_type(store, b, NARROW, v, "count") == "int32"
+  with IsauraCopy(model_id=NARROW, model_version=v, bucket=b) as c:
+    c.copy()
+  assert chunk_type(store, LOCAL_PUB, NARROW, v, "count") == "int32"
+  dst = f"proj-{uuid.uuid4().hex[:10]}"
+  store.ensure_bucket(dst)
+  pull_from(monkeypatch, b, NARROW, v, dst, [mol(i) for i in range(20)], tmp_path)
+  assert chunk_type(store, dst, NARROW, v, "count") == "int32"
+  pd.testing.assert_frame_equal(read(NARROW, v, dst, [mol(4), mol(5)]), read(NARROW, v, b, [mol(4), mol(5)]))

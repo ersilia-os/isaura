@@ -180,7 +180,7 @@ as a fallback; a failed fetch is an error. Behaviour change: yes, when GitHub fa
 file logs an error and the write continues with inferred types, which can differ between batches,
 breaking K1. Unknown declared types become strings. **Change:** fail, with an explicit override.
 
-**C8. Pulled integer columns with blanks become float64.** *Proposed.* `resolve_copy_types` reads types
+**C8. Pulled integer columns with blanks become float64.** *Done* (December 2026: persist and pull take column types from the stored chunk's Parquet schema, so an int32 column with blanks stays int32; tests test_c8_persist_and_pull_keep_integer_column_with_blanks_as_int32, test_c8_resolve_copy_types_prefers_stored_schema). `resolve_copy_types` reads types
 from the pandas frame, where an int32 column with nulls is already float64
 ([parquet.py:252](../isaura/parquet.py#L252)). **Change:** take types from the Parquet schema.
 

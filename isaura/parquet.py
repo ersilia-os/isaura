@@ -249,17 +249,19 @@ def _declared_for_copy(model_id, output_cols):
   return {}
 
 
-def resolve_copy_types(model_id, df):
+def resolve_copy_types(model_id, df, source_schema=None):
   """{column: arrow type} for copying already-stored rows (pull/copy) faithfully.
 
   Numeric/bool columns keep their source type exactly (float32 stays float32, float64 is
   never downcast). Only text columns that run_columns declares numeric are healed, losslessly
   (float->float64, integer->int64). The run_columns contract is never enforced on a copy.
+  C8: types come from the stored Parquet schema when given (pandas turns int32 with nulls into float64).
   """
   src = pa.Schema.from_pandas(df.iloc[:0], preserve_index=False)
+  stored = set(source_schema.names) if source_schema is not None else set()
   types, text = {}, []
   for col in df.columns:
-    t = src.field(col).type
+    t = (source_schema if col in stored else src).field(col).type
     if col in PREFIX_STRING_COLS:
       types[col] = pa.string()
     elif pa.types.is_floating(t) or pa.types.is_integer(t) or pa.types.is_boolean(t):
