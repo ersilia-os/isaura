@@ -626,6 +626,41 @@ def read_index_keys(store, bucket, base, tmpdir):
       pass
 
 
+def _catalog_entries(store, bucket, base, tmpdir):
+  """Entries recorded in {base}/catalog.json, or None if it can't be read."""
+  local = os.path.join(tmpdir, f"catalog_{uuid.uuid4().hex}.json")
+  try:
+    store.download_file(bucket, f"{base.strip('/')}/{CATALOG_FILE}", local)
+    with open(local, encoding="utf-8") as f:
+      return int(json.load(f)["entries"])
+  except Exception:
+    return None
+  finally:
+    if os.path.exists(local):
+      os.remove(local)
+
+
+def read_complete_keys(store, bucket, base, tmpdir):
+  """Every molecule key stored for a model, as (keys, rebuilt_sink); (None, None) without index.sqlite.
+
+  index.sqlite covers only the write session that uploaded it (see build_location_index). When it
+  holds fewer keys than catalog.json records, the keys are rebuilt from the chunk files and the
+  complete index is returned as a finalized LocationSink (the caller closes it); otherwise None."""
+  keys = read_index_keys(store, bucket, base, tmpdir)
+  if keys is None:
+    return None, None
+  expected = _catalog_entries(store, bucket, base, tmpdir)
+  if expected is not None and len(keys) >= expected:
+    return keys, None
+  logger.debug(f"[index] index.sqlite has {len(keys)} keys, catalog.json {expected}: rebuilding from chunks")
+  sink = scan_chunk_locations(store, bucket, base, tmpdir)
+  sink._drain()
+  # Legacy data can hold repeated rows; keep one location per key so the unique index builds.
+  sink.conn.execute("DELETE FROM loc WHERE rowid NOT IN (SELECT MIN(rowid) FROM loc GROUP BY key)")
+  sink.finalize_index()
+  return [r[0] for r in sink.conn.execute("SELECT key FROM loc")], sink
+
+
 def scan_chunk_locations(store, bucket, base, tmpdir, key_cols=_INPUT_C):
   """Rebuild-from-data counterpart to write-time capture (Option B): read the input/smiles
   column back from every chunk_*.parquet under {base}/data/, one row group at a time (no
