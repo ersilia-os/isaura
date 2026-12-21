@@ -215,7 +215,7 @@ Rich markup ([logging.py:38](../isaura/logging.py#L38)): `[stream]`, `[dtype]` a
 **C15. `persist -o DIR` crashes** after downloading every model in the project, not just the one asked
 for. *Proposed.* **Change:** remove `-o` from `persist` (a dump is not a persist).
 
-**C16. Catalog and stats can mix up `v1` and `v10`.** *Proposed.* Model prefixes have no trailing `/`
+**C16. Catalog and stats can mix up `v1` and `v10`.** *Done* (December 2026: inspect, catalog and stats list model/version prefixes with a trailing /; tests test_c16_inspect_and_stats_keep_v1_and_v10_apart). Model prefixes have no trailing `/`
 ([manage.py:1865](../isaura/manage.py#L1865)). **Change:** add it.
 
 ---

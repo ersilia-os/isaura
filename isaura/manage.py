@@ -1868,7 +1868,7 @@ class IsauraInspect:
 
   def find_chunk_keys(self, bucket, model_id, model_version):
     """Yield (key, size_bytes) for every Parquet chunk file for this model."""
-    pref = get_pref(model_id, model_version)
+    pref = get_pref(model_id, model_version) + "/"  # C16: "/" so v1 does not match v10
     for obj in self.iter_object_meta(bucket, pref):
       k = obj.get("Key") or ""
       if "/chunk_" in k and k.endswith(".parquet"):
@@ -1943,7 +1943,7 @@ class IsauraInspect:
     for mid, mv in self.iter_models(bucket, prefix_filter=prefix_filter):
       chunks = 0
       total_bytes = 0
-      for obj in self.iter_object_meta(bucket, get_pref(mid, mv)):
+      for obj in self.iter_object_meta(bucket, get_pref(mid, mv) + "/"):
         k = obj.get("Key", "")
         if "/chunk_" in k and k.endswith(".parquet"):
           chunks += 1
@@ -2034,7 +2034,7 @@ class IsauraInspect:
 
   def find_any_chunk_key(self, bucket, model_id, model_version):
     """Return the key of the first Parquet chunk found for a model, or None."""
-    pref = get_pref(model_id, model_version)
+    pref = get_pref(model_id, model_version) + "/"
     for k in self.list_objects(bucket, pref):
       if "/chunk_" in k and k.endswith(".parquet"):
         return k
@@ -2121,7 +2121,7 @@ class IsauraStat:
 
   def _collect_objects(self, bucket, model_id, model_version):
     """List all objects for a model and return (total_bytes, total_gb, chunks, first_chunk_key)."""
-    pref = get_pref(model_id, model_version)
+    pref = get_pref(model_id, model_version) + "/"
     total_bytes = 0
     chunks = []
     first_chunk = None

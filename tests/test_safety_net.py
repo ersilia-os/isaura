@@ -479,3 +479,18 @@ def test_c2_empty_inputs_are_dropped_not_stored_as_text(project, model, rows, ca
   assert set(stored_index_keys(store, b, model, v)) == {mol(0), mol(3)}
   out = " ".join(re.sub(r"\x1b\[[0-9;]*m", "", capsys.readouterr().out).split())
   assert "2 blank inputs skipped" in out and "duplicates" not in out
+
+
+# --- Inspect and stats (C16, C12) ---------------------------------------------------------------
+def test_c16_inspect_and_stats_keep_v1_and_v10_apart(project):
+  from isaura.manage import IsauraInspect, IsauraStat
+  b, v = project["bucket"], project["version"]
+  write(NARROW, v, b, narrow_rows(range(3)))
+  write(NARROW, v + "0", b, narrow_rows(range(3, 9)))  # "v…0" starts with "v…"
+  insp = IsauraInspect(model_id=NARROW, model_version=v, project_name=b)
+  own = [k for k, _ in insp.find_chunk_keys(b, NARROW, v)]
+  assert own and all(k.startswith(f"{NARROW}/{v}/") for k in own)
+  assert insp.find_any_chunk_key(b, NARROW, v).startswith(f"{NARROW}/{v}/")
+  assert [m["chunks"] for m in insp.inspect_models(b)] == [len(own)]
+  _, _, chunks, _ = IsauraStat(project_name=b)._collect_objects(b, NARROW, v)
+  assert sorted(k for k, _ in chunks) == sorted(own)
