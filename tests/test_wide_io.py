@@ -695,6 +695,17 @@ def test_base_transfer_select_rows_batched_streaming_mode_skips_duckdb(monkeypat
   assert list(chunks[0]["input"]) == ["a"]
 
 
+def test_streaming_csv_sink_writes_one_unquoted_header(tmp_path):
+  from isaura.progress import StreamingCsvSink
+
+  out = tmp_path / "out.csv"
+  with StreamingCsvSink(str(out)) as sink:
+    sink.write_df(pd.DataFrame({"input": ["CC"], "x": [1.5]}))
+    sink.write_df(pd.DataFrame({"input": ["CCO"], "x": [2.0]}))
+  assert out.read_text() == "input,x\nCC,1.5\nCCO,2\n"
+  assert sink.rows_written == 2
+
+
 def test_chunk_row_limit_uses_output_dimension_threshold():
   assert chunk_row_limit(150) == MAX_ROWS_PER_FILE
   assert chunk_row_limit(99) == MAX_ROWS
