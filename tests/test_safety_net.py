@@ -1023,3 +1023,37 @@ def test_c9_remove_rebuilds_index_with_repeated_rows(project, tmp_path, model, r
   assert stored_index_keys(store, b, model, v) == set(survivors)
   assert catalog_entries(store, b, model, v) == 4
   assert list(read(model, v, b, survivors)["input"]) == survivors
+
+
+# --- destroy asks before deleting a whole project (P5) --------------------------------------------
+
+
+def _bucket_exists(store, bucket):
+  return bucket in {b["Name"] for b in store.client.list_buckets()["Buckets"]}
+
+
+@pytest.mark.parametrize("extra", [[], ["-v", "v1"]], ids=["no-version", "version-without-model"])
+def test_p5_destroy_project_asks_first_and_no_keeps_it(project, extra):
+  from click.testing import CliRunner
+  from isaura.cli import cli
+
+  store, b = project["store"], project["bucket"]
+  r = CliRunner().invoke(cli, ["destroy", "-pn", b, *extra], input="n\n")
+  assert r.exit_code == 0, r.output
+  assert "destroy the entire project" in r.output and "Proceed?" in r.output
+  assert _bucket_exists(store, b)
+  r = CliRunner().invoke(cli, ["destroy", "-pn", b, *extra], input="\n")  # default answer is No
+  assert _bucket_exists(store, b)
+  r = CliRunner().invoke(cli, ["destroy", "-pn", b, *extra], input="y\n")
+  assert r.exit_code == 0, r.output
+  assert not _bucket_exists(store, b)
+
+
+def test_p5_canonical_buckets_cannot_be_destroyed_whole(s3):
+  from click.testing import CliRunner
+  from isaura.cli import cli
+
+  for b in (LOCAL_PUB, LOCAL_PRI):
+    r = CliRunner().invoke(cli, ["destroy", "-pn", b, "--yes"])
+    assert r.exit_code != 0 and "reserved" in r.output
+    assert _bucket_exists(s3, b)

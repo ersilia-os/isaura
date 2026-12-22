@@ -101,9 +101,9 @@ with `--access public` silently turns a private project public
 ([cli.py:156](../isaura/cli.py#L156)). **Change:** refuse if the project exists with another access
 level; validate names against S3 rules (lowercase, 3–63 characters). Behaviour change: yes.
 
-**P5. `isaura destroy -pn X -v v1` without `-m` destroys the whole project.** *Proposed.* The version
-is ignored, and with `-y` there is no warning ([cli.py:348](../isaura/cli.py#L348)). **Change:** error
-when `--version` is given without `--model-id`. Behaviour change: yes.
+**P5. `isaura destroy` without `-m` destroys the whole project, even when `-v` is given.** *Decided: keep*
+(December 2026). This is intended: the command destroys a project bucket or one model version in it.
+The only protection is that `isaura-public` and `isaura-private` can never be destroyed as a whole.
 
 **P6. Unreadable index files are treated as absent, then overwritten.** *Done* (cba3087: only a missing file means new, any other load error raises; tests test_p6_*). Any error while
 downloading `bloom.pkl` or `index.json` (timeout, server error, the MinIO lock error) gives an empty
