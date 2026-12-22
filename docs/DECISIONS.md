@@ -325,7 +325,7 @@ writer stops buffering up to 2 M Python dicts.
 helper** (four copies across `IsauraInspect` and `IsauraStat`, about 680 lines together, which
 disagree on sizes and types).
 
-**S5. One retry policy.** *Decided: go.* Three hand-written upload-retry loops sit on top of boto's own retries (up
+**S5. One retry policy.** *Done:* one attempt each, on top of boto's own retries; one clear error. Three hand-written upload-retry loops sit on top of boto's own retries (up
 to 15 attempts).
 
 **S6. `IsauraChecker` becomes read-only.** *Done.* Keep `seen_many` (K10); remove `register`, its checkpoint

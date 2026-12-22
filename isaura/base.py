@@ -457,53 +457,35 @@ class BloomIndex:
       self.index[v] = list(rc)
     self._added += 1
 
-  def persist(self, retries=3):
+  def persist(self):
     """Save the Bloom filter and JSON index to MinIO with atomic local writes.
 
     Each file is written to a `.tmp` sibling first, then renamed to avoid
-    leaving a corrupt file if the process is interrupted. Retries the upload
-    up to `retries` times before raising.
-
-    Args:
-        retries: Number of upload attempts before raising RuntimeError.
+    leaving a corrupt file if the process is interrupted.
 
     Raises:
-        RuntimeError: If the upload fails after all retries.
+        RuntimeError: If an upload fails (after boto's own retries, S5).
     """
     tb = f"{self.local_bloom}.tmp"
     with open(tb, "wb") as f:
       pickle.dump(self.sbf, f, protocol=pickle.HIGHEST_PROTOCOL)
     os.replace(tb, self.local_bloom)
-    for attempt in range(1, retries + 1):
-      try:
-        self.store.upload_file(self.local_bloom, self.bucket, self.bloom_key)
-        break
-      except Exception as e:
-        if attempt < retries:
-          logger.warning(f"bloom upload attempt {attempt}/{retries} failed: {e}")
-          time.sleep(1)
-        else:
-          raise RuntimeError(
-            f"bloom upload failed after {retries} attempts — aborting to prevent duplicates: {e}"
-          ) from e
+    upload_or_raise(self.store, self.local_bloom, self.bucket, self.bloom_key, "bloom filter")
     if self.index is not None:
       ti = f"{self.local_index}.tmp"
       with open(ti, "w", encoding="utf-8") as f:
         json.dump(self.index, f, separators=(",", ":"), ensure_ascii=False)
       os.replace(ti, self.local_index)
-      for attempt in range(1, retries + 1):
-        try:
-          self.store.upload_file(self.local_index, self.bucket, self.index_key)
-          break
-        except Exception as e:
-          if attempt < retries:
-            logger.warning(f"index upload attempt {attempt}/{retries} failed: {e}")
-            time.sleep(1)
-          else:
-            raise RuntimeError(
-              f"index upload failed after {retries} attempts: {e}"
-            ) from e
+      upload_or_raise(self.store, self.local_index, self.bucket, self.index_key, "index.json")
     self._added = 0
+
+
+def upload_or_raise(store, local, bucket, key, what):
+  """S5: one attempt; boto already retries each S3 request (adaptive, MinioStore's client config)."""
+  try:
+    store.upload_file(local, bucket, key)
+  except Exception as e:
+    raise RuntimeError(f"{what} upload to {bucket}/{key} failed: {e}") from e
 
 
 def molecule_keys(df):
@@ -687,7 +669,7 @@ def _copy_loc_rows(src, dst, verb, batch=50000):
     dst.executemany(f"{verb} INTO loc(key, chunk, rg) VALUES (?, ?, ?)", rows)
 
 
-def build_location_index(loc_sink, store, bucket, base, retries=3, replace=False):
+def build_location_index(loc_sink, store, bucket, base, replace=False):
   """Finalize a LocationSink into index.sqlite and upload it to {base}/index.sqlite (a
   single-object PUT is atomic). No-op when nothing was captured — never overwrites an existing
   index with an empty one. Returns entries indexed.
@@ -704,16 +686,7 @@ def build_location_index(loc_sink, store, bucket, base, retries=3, replace=False
   try:
     entries = target.finalize_index(chunks)
     key = f"{base.strip('/')}/{INDEX_SQLITE_FILE}"
-    for attempt in range(1, retries + 1):
-      try:
-        store.upload_file(target.path, bucket, key)
-        break
-      except Exception as e:
-        if attempt < retries:
-          logger.warning(f"index.sqlite upload attempt {attempt}/{retries} failed: {e}")
-          time.sleep(1)
-        else:
-          raise RuntimeError(f"index.sqlite upload failed after {retries} attempts: {e}") from e
+    upload_or_raise(store, target.path, bucket, key, "index.sqlite")
   finally:
     if target is not loc_sink:
       target.close()

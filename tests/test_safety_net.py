@@ -1711,3 +1711,21 @@ def test_s9_insert_post_has_a_timeout_when_on(monkeypatch):
   monkeypatch.setattr(nns, "build_index_status", lambda *a, **k: {})
   nns.post_apprx(pd.DataFrame({"input": ["C"]}), "coll")
   assert seen["timeout"] is not None and all(t for t in seen["timeout"])
+
+
+# --- S5: one retry policy (boto's) -----------------------------------------------------------------
+def test_s5_failed_upload_is_tried_once_and_named(project, monkeypatch, tmp_path):
+  from isaura.base import MinioStore
+  b, store = project["bucket"], project["store"]
+  calls = []
+
+  def refuse(self, local, bucket, key, *a, **k):
+    calls.append(key)
+    raise OSError("simulated outage")
+
+  bi = BloomIndex(store, b, "m/v1/tranches", str(tmp_path))
+  bi.register("C")
+  monkeypatch.setattr(MinioStore, "upload_file", refuse)
+  with pytest.raises(RuntimeError, match="bloom filter upload to .*bloom.pkl failed: simulated outage"):
+    bi.persist()
+  assert calls == ["m/v1/tranches/bloom.pkl"]  # boto retries each request; isaura adds no loop
