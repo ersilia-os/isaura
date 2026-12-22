@@ -35,24 +35,26 @@ S3_ENDPOINT = f"http://127.0.0.1:{S3_PORT}"
 S3_KEY, S3_SECRET = "isauratest", "isauratest123"
 LOCAL_PUB, LOCAL_PRI = "test-local-public", "test-local-private"
 
+# Drop every isaura setting from the real shell (new and old names), then set the test ones.
+_SETTING = ("ISAURA_", "MINIO_", "DEFAULT_BUCKET", "DEFAULT_PRIVATE", "NNS_")
+for _k in [k for k in os.environ if k.startswith(_SETTING) and not k.startswith("ISAURA_TEST_")]:
+  os.environ.pop(_k)
 os.environ.update({
   "HOME": _TEST_HOME,
-  "MINIO_ENDPOINT": S3_ENDPOINT,
-  "MINIO_ENDPOINT_CLOUD": S3_ENDPOINT,
-  "MINIO_LOCAL_AK": S3_KEY,
-  "MINIO_LOCAL_SK": S3_SECRET,
-  "MINIO_CLOUD_AK": S3_KEY,
-  "MINIO_CLOUD_SK": S3_SECRET,
-  "MINIO_PRIV_CLOUD_AK": S3_KEY,
-  "MINIO_PRIV_CLOUD_SK": S3_SECRET,
+  "ISAURA_MINIO_ENDPOINT": S3_ENDPOINT,
+  "ISAURA_MINIO_ENDPOINT_CLOUD": S3_ENDPOINT,
+  "ISAURA_MINIO_LOCAL_AK": S3_KEY,
+  "ISAURA_MINIO_LOCAL_SK": S3_SECRET,
+  "ISAURA_MINIO_CLOUD_AK": S3_KEY,
+  "ISAURA_MINIO_CLOUD_SK": S3_SECRET,
+  "ISAURA_MINIO_PRIV_CLOUD_AK": S3_KEY,
+  "ISAURA_MINIO_PRIV_CLOUD_SK": S3_SECRET,
   # Local canonical buckets differ from push's hardcoded cloud names (isaura-public/private),
   # so one MinIO can play both the local and the cloud store.
-  "DEFAULT_BUCKET_NAME": LOCAL_PUB,
-  "DEFAULT_PRIVATE_BUCKET_NAME": LOCAL_PRI,
-  "NNS_ENDPOINT": "http://127.0.0.1:9",  # nothing listens: NNS calls fail fast and are logged
+  "ISAURA_DEFAULT_BUCKET_NAME": LOCAL_PUB,
+  "ISAURA_DEFAULT_PRIVATE_BUCKET_NAME": LOCAL_PRI,
+  "ISAURA_NNS_ENDPOINT": "http://127.0.0.1:9",  # nothing listens: NNS calls fail fast and are logged
 })
-os.environ.pop("ISAURA_SKIP_COLUMN_CHECK", None)
-os.environ.pop("ISAURA_ALLOW_INFERRED_TYPES", None)
 
 import isaura.const as _const  # noqa: E402
 

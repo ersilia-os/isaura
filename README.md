@@ -57,7 +57,7 @@ pip install -e .
 
 > **Using uv?** Run `uv sync` instead and activate the environment with `source .venv/bin/activate`.
 
-A local configuration file is created automatically at `~/.isaura/.env` with sensible defaults the first time you run any `isaura` command.
+isaura works with the local store out of the box: its defaults match `isaura engine --start`. Settings you change are saved in `~/.isaura/.env` (see [docs/CONFIGURATION.md](docs/CONFIGURATION.md)).
 
 ---
 
@@ -230,7 +230,7 @@ isaura stats -pn myproject --remote -o ./reports
 
 ## Configuration
 
-Configuration is stored in `~/.isaura/.env` and created automatically on first run. You can view or update it at any time with:
+Configuration is stored in `~/.isaura/.env`, and settings exported in your shell (`ISAURA_...`) take precedence over it. You can view or update the file at any time with:
 
 ```bash
 isaura configure                 # view current config

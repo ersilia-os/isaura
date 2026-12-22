@@ -66,6 +66,8 @@ def cloud_credentials(bucket):
   if not ak or not sk:
     which = "private" if private else "public"
     raise IsauraError(f"No remote {which} credentials configured for '{bucket}'. Run 'isaura configure --remote' first.")
+  if not c.MINIO_ENDPOINT_CLOUD:  # R2: no built-in remote address
+    raise IsauraError("No remote store address configured. Run 'isaura configure --remote' first.")
   return {"endpoint": c.MINIO_ENDPOINT_CLOUD, "access": ak, "secret": sk}
 
 
@@ -1728,7 +1730,7 @@ class _BaseTransfer:
       self.bucket,
       self.tranches,
       self.tmpdir,
-      bloom_filename=os.getenv("BLOOM_FILENAME", BLOOM_FILENAME),
+      bloom_filename=BLOOM_FILENAME,
     )
     self._output_dimension = None
 

@@ -1471,3 +1471,104 @@ def test_r8_exception_logs_the_traceback():
     "  logger.exception('outer message')\n"
   )
   assert "outer message" in out and "ValueError" in out and "the real cause" in out
+
+
+# --- settings: ISAURA_ names, shell wins, nothing written at import, layout fixed (R2) --------------
+
+
+def _settings(tmp_path, shell=None, env_file=None, expr="None"):
+  """Import isaura.const in a fresh process with this shell environment and ~/.isaura/.env."""
+  import subprocess
+  import sys
+
+  home = tmp_path / f"home-{uuid.uuid4().hex[:6]}"
+  home.mkdir()
+  if env_file is not None:
+    (home / ".isaura").mkdir()
+    (home / ".isaura" / ".env").write_text(env_file)
+  env = {k: v for k, v in os.environ.items() if not k.startswith(("ISAURA_", "MINIO_", "DEFAULT_", "NNS_"))}
+  env.update({"HOME": str(home), **(shell or {})})
+  code = f"import json, isaura.const as c\nprint('RESULT=' + json.dumps({expr}))"
+  r = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
+  out = r.stdout + r.stderr
+  result = next((json.loads(line[7:]) for line in r.stdout.splitlines() if line.startswith("RESULT=")), None)
+  return r.returncode, result, " ".join(re.sub(r"\x1b\[[0-9;]*m", "", out).split())
+
+
+def test_r2_new_names_and_shell_wins_over_the_file(tmp_path):
+  rc, v, _ = _settings(
+    tmp_path, shell={"ISAURA_MINIO_ENDPOINT": "http://shell:1"},
+    env_file="ISAURA_MINIO_ENDPOINT=http://file:2\nISAURA_PUSH_WORKERS=7\n", expr="[c.MINIO_ENDPOINT, c.PUSH_WORKERS]",
+  )
+  assert rc == 0 and v == ["http://shell:1", 7]
+
+
+def test_r2_old_names_in_the_file_still_work_silently(tmp_path):
+  rc, v, out = _settings(tmp_path, env_file="MINIO_ENDPOINT=http://old:3\nSTORE_DIRECTORY=/tmp/x\n",
+                         expr="[c.MINIO_ENDPOINT, c.STORE_DIRECTORY]")
+  assert rc == 0 and v == ["http://old:3", "/tmp/x"] and "Old isaura setting names" not in out
+
+
+def test_r2_old_names_in_the_shell_work_with_a_warning(tmp_path):
+  rc, v, out = _settings(tmp_path, shell={"MINIO_ENDPOINT": "http://old:4"}, expr="c.MINIO_ENDPOINT")
+  assert rc == 0 and v == "http://old:4"
+  assert "Old isaura setting names" in out and "ISAURA_MINIO_ENDPOINT" in out
+
+
+def test_r2_new_name_wins_over_old_name(tmp_path):
+  rc, v, out = _settings(tmp_path, shell={"MINIO_ENDPOINT": "http://old:5", "ISAURA_MINIO_ENDPOINT": "http://new:6"},
+                         expr="c.MINIO_ENDPOINT")
+  assert rc == 0 and v == "http://new:6" and "Old isaura setting names" not in out
+
+
+def test_r2_unrelated_generic_variables_are_ignored(tmp_path):
+  rc, v, out = _settings(tmp_path, shell={"BATCH": "small", "TIMEOUT": "soon", "STORE_DIRECTORY": "/elsewhere"},
+                         expr="[c.BATCH, c.TIMEOUT, c.STORE_DIRECTORY.endswith('isaura-temp')]")
+  assert rc == 0 and v == [10000, 3600, True] and "Old isaura setting names" not in out
+
+
+def test_r2_old_shell_name_with_a_bad_value_is_ignored_with_a_warning(tmp_path):
+  rc, v, out = _settings(tmp_path, shell={"PUSH_WORKERS": "lots"}, expr="c.PUSH_WORKERS")
+  assert rc == 0 and v == 4 and "ignored" in out
+
+
+def test_r2_bad_value_under_the_new_name_fails_clearly(tmp_path):
+  rc, _, out = _settings(tmp_path, shell={"ISAURA_PUSH_WORKERS": "lots"})
+  assert rc != 0 and "ISAURA_PUSH_WORKERS='lots': expected a whole number" in out
+
+
+def test_r2_layout_values_cannot_be_overridden(tmp_path):
+  shell = {"ISAURA_BLOOM_FILENAME": "x.pkl", "BLOOM_FILENAME": "y.pkl", "ISAURA_WIDE_OUTPUT_DIM_THRESHOLD": "5",
+           "ISAURA_RUN_COLUMNS_FILE": "z.csv"}
+  rc, v, _ = _settings(tmp_path, shell=shell, expr="[c.BLOOM_FILENAME, c.WIDE_OUTPUT_DIM_THRESHOLD, c.RUN_COLUMNS_FILE]")
+  assert rc == 0 and v == ["bloom.pkl", 100, "model/framework/columns/run_columns.csv"]
+
+
+def test_r2_import_does_not_change_the_environment(tmp_path):
+  rc, v, _ = _settings(tmp_path, env_file="ISAURA_MINIO_CLOUD_AK=k\nMINIO_ENDPOINT=http://f:1\n",
+                       expr="[k for k in __import__('os').environ if 'MINIO' in k]")
+  assert rc == 0 and v == []
+
+
+def test_r2_no_built_in_remote_address(monkeypatch):
+  import isaura.const as c
+  from isaura.base import cloud_credentials
+
+  monkeypatch.setattr(c, "MINIO_ENDPOINT_CLOUD", None)
+  with pytest.raises(IsauraError, match="No remote store address"):
+    cloud_credentials("isaura-public")
+
+
+def test_r2_configure_writes_new_names_and_old_ones_for_older_installs(tmp_path, monkeypatch):
+  import sys
+  import types
+
+  monkeypatch.setitem(sys.modules, "questionary", types.ModuleType("questionary"))  # optional UI dependency
+  from isaura.configure import _read_env_file, _write_env_file
+
+  env = tmp_path / ".env"
+  _write_env_file(env, {"MINIO_CLOUD_AK": "old", "ISAURA_MINIO_CLOUD_AK": "new", "ISAURA_PUSH_WORKERS": "3"})
+  text = env.read_text()
+  assert "ISAURA_MINIO_CLOUD_AK=new" in text and "\nMINIO_CLOUD_AK=new" in text
+  assert "\nPUSH_WORKERS" not in text  # only settings isaura 2.4 reads get an old-name copy
+  assert _read_env_file(env) == {"ISAURA_MINIO_CLOUD_AK": "new", "ISAURA_PUSH_WORKERS": "3"}

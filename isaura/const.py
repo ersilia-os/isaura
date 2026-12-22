@@ -15,25 +15,97 @@ def write_private_file(path, text):
     f.write(text)
 
 
-try:
-  from dotenv import load_dotenv
-  _user_env = Path.home() / ".isaura" / ".env"
-  if not _user_env.exists():
-    write_private_file(
-      _user_env,
-      "MINIO_ENDPOINT=http://127.0.0.1:9000\n"
-      "NNS_ENDPOINT=http://127.0.0.1:8080\n"
-      "DEFAULT_BUCKET_NAME=isaura-public\n"
-      "DEFAULT_PRIVATE_BUCKET_NAME=isaura-private\n"
-      "MINIO_LOCAL_AK=minioadmin123\n"
-      "MINIO_LOCAL_SK=minioadmin1234\n",
-    )
-  elif _user_env.stat().st_mode & 0o077:  # tighten files created by older versions
-    os.chmod(_user_env.parent, 0o700)
-    os.chmod(_user_env, 0o600)
-  load_dotenv(dotenv_path=_user_env, override=True)
-except Exception:
-  pass
+# --- Settings (R2) -----------------------------------------------------------------------------
+# Every setting is ISAURA_<NAME>. Lookup order: shell ISAURA_<NAME>, shell <NAME> (old name,
+# deprecated, warned once; never for generic names), ~/.isaura/.env ISAURA_<NAME>, then its old
+# <NAME>. Importing isaura writes nothing and does not change os.environ.
+ENV_FILE = Path.home() / ".isaura" / ".env"
+PREFIX = "ISAURA_"
+RENAMED = {"STORE_DIRECTORY": "ISAURA_TEMP_DIR"}  # old name -> new name, when not PREFIX + old
+NO_SHELL_FALLBACK = {"BATCH", "TIMEOUT", "FLUSH_EVERY", "COLLECTION", "STORE_DIRECTORY"}  # too generic
+DEPRECATED_SHELL_NAMES = []  # old names read from the shell, for the warning below
+
+
+def read_env_file(path=ENV_FILE):
+  """Key/value pairs of a .env file (comments and blanks ignored); {} if it does not exist."""
+  out = {}
+  try:
+    text = Path(path).read_text()
+  except OSError:
+    return out
+  for line in text.splitlines():
+    line = line.strip()
+    if line and not line.startswith("#") and "=" in line:
+      k, _, v = line.partition("=")
+      out[k.strip()] = v.strip().strip('"').strip("'")
+  return out
+
+
+def new_name(old):
+  return RENAMED.get(old, old if old.startswith(PREFIX) else PREFIX + old)
+
+
+_FILE = read_env_file()
+
+
+def _raw(name):
+  """(value, variable it came from) for a setting known by its old name, or (None, None)."""
+  new = new_name(name)
+  if os.environ.get(new, "") != "":
+    return os.environ[new], new
+  if name != new and name not in NO_SHELL_FALLBACK and os.environ.get(name, "") != "":
+    DEPRECATED_SHELL_NAMES.append(name)
+    return os.environ[name], name
+  for key in (new, name):
+    if _FILE.get(key, "") != "":
+      return _FILE[key], key
+  return None, None
+
+
+def _parsed(name, default, parse, what):
+  value, src = _raw(name)
+  if value is None:
+    return default
+  try:
+    return parse(value)
+  except ValueError:
+    if src == name and name != new_name(name):  # an old name: probably another program's variable
+      DEPRECATED_SHELL_NAMES.append(f"{name} (ignored: {value!r} is not {what})")
+      return default
+    raise ValueError(f"isaura setting {src}={value!r}: expected {what}") from None
+
+
+def _str(name, default=None):
+  value, _ = _raw(name)
+  return default if value is None else value
+
+
+def _int(name, default):
+  return _parsed(name, default, int, "a whole number")
+
+
+def _float(name, default):
+  return _parsed(name, default, float, "a number")
+
+
+def _bool(name, default=False):
+  def parse(v):
+    v = v.strip().lower()
+    if v in ("1", "true", "yes", "on"):
+      return True
+    if v in ("0", "false", "no", "off"):
+      return False
+    raise ValueError(v)
+  return _parsed(name, default, parse, "true or false")
+
+
+def tighten_env_file(path=ENV_FILE):
+  """P11: make an existing ~/.isaura/.env (cloud secrets) owner-only. Called by the CLI, not at import."""
+  path = Path(path)
+  if path.exists() and path.stat().st_mode & 0o077:
+    os.chmod(path.parent, 0o700)
+    os.chmod(path, 0o600)
+
 
 ACCESS_FILE = "access.json"
 CATALOG_FILE = "catalog.json"
@@ -56,41 +128,39 @@ GITHUB_CONTENT_URL = f"https://raw.githubusercontent.com/{GITHUB_ORG}"
 METADATA_JSON = "metadata.json"
 METADATA_YML = "metadata.yml"
 # Authoritative per-column output types: name,type,direction,description
-RUN_COLUMNS_FILE = os.getenv("RUN_COLUMNS_FILE", "model/framework/columns/run_columns.csv")
+RUN_COLUMNS_FILE = "model/framework/columns/run_columns.csv"  # layout: fixed (R2)
 
-COLLECTION = os.getenv("COLLECTION", "eos3b5e")
-MINIO_ENDPOINT = os.getenv("MINIO_ENDPOINT", "http://127.0.0.1:9000")
-TIMEOUT = os.getenv("TIMEOUT", 3600)
-MINIO_ENDPOINT_CLOUD = os.getenv("MINIO_ENDPOINT_CLOUD") or "http://83.48.73.209:8080"
-NNS_ENDPOINT_BASE = os.getenv("NNS_ENDPOINT") or "http://127.0.0.1:8080"
+COLLECTION = _str("COLLECTION", "eos3b5e")
+MINIO_ENDPOINT = _str("MINIO_ENDPOINT", "http://127.0.0.1:9000")
+TIMEOUT = _int("TIMEOUT", 3600)
+MINIO_ENDPOINT_CLOUD = _str("MINIO_ENDPOINT_CLOUD")  # no built-in address: set by isaura configure --remote
+NNS_ENDPOINT_BASE = _str("NNS_ENDPOINT", "http://127.0.0.1:8080")
 
-MINIO_LOCAL_AK = os.getenv("MINIO_LOCAL_AK", "minioadmin123")
-MINIO_LOCAL_SK = os.getenv("MINIO_LOCAL_SK", "minioadmin1234")
-MINIO_CLOUD_AK = os.getenv("MINIO_CLOUD_AK", None)
-MINIO_CLOUD_SK = os.getenv("MINIO_CLOUD_SK", None)
-MINIO_PRIV_CLOUD_AK = os.getenv("MINIO_PRIV_CLOUD_AK", None)
-MINIO_PRIV_CLOUD_SK = os.getenv("MINIO_PRIV_CLOUD_SK", None)
+MINIO_LOCAL_AK = _str("MINIO_LOCAL_AK", "minioadmin123")
+MINIO_LOCAL_SK = _str("MINIO_LOCAL_SK", "minioadmin1234")
+MINIO_CLOUD_AK = _str("MINIO_CLOUD_AK")
+MINIO_CLOUD_SK = _str("MINIO_CLOUD_SK")
+MINIO_PRIV_CLOUD_AK = _str("MINIO_PRIV_CLOUD_AK")
+MINIO_PRIV_CLOUD_SK = _str("MINIO_PRIV_CLOUD_SK")
 
-isaura_temp = os.path.join(Path.home(), "isaura", "isaura-temp")
-if not os.path.exists(isaura_temp):
-  os.makedirs(isaura_temp)
-STORE_DIRECTORY = os.getenv("STORE_DIRECTORY", isaura_temp)
+# Temp folder (ISAURA_TEMP_DIR); created on first use by utils.make_temp, not at import.
+STORE_DIRECTORY = _str("STORE_DIRECTORY", os.path.join(Path.home(), "isaura", "isaura-temp"))
 
 # Wide-model chunk size. 10k rows keeps per-chunk RAM bounded (e.g. 10k x 3200
 # float64 cols ~= 250MB vs ~2.5GB at 100k), which the read/pull path relies on.
-MAX_ROWS_PER_FILE = int(os.getenv("MAX_ROWS_PER_FILE", "10000"))
-IMMUTABLE_CHUNK_COLS_THRESHOLD = int(os.getenv("IMMUTABLE_CHUNK_COLS_THRESHOLD", "128"))
-WIDE_OUTPUT_DIM_THRESHOLD = int(os.getenv("WIDE_OUTPUT_DIM_THRESHOLD", "100"))
+MAX_ROWS_PER_FILE = _int("MAX_ROWS_PER_FILE", 10000)
+IMMUTABLE_CHUNK_COLS_THRESHOLD = _int("IMMUTABLE_CHUNK_COLS_THRESHOLD", 128)
+WIDE_OUTPUT_DIM_THRESHOLD = 100  # layout: decides how a model is stored, so fixed (R2)
 
-DEFAULT_WRITE_BATCH_ROWS = int(os.getenv("DEFAULT_WRITE_BATCH_ROWS", "100000"))
-WIDE_WRITE_BATCH_ROWS = int(os.getenv("WIDE_WRITE_BATCH_ROWS", "50000"))
-WRITE_INPUT_CHUNK_ROWS = int(os.getenv("WRITE_INPUT_CHUNK_ROWS", "50000"))
+DEFAULT_WRITE_BATCH_ROWS = _int("DEFAULT_WRITE_BATCH_ROWS", 100000)
+WIDE_WRITE_BATCH_ROWS = _int("WIDE_WRITE_BATCH_ROWS", 50000)
+WRITE_INPUT_CHUNK_ROWS = _int("WRITE_INPUT_CHUNK_ROWS", 50000)
 
-STREAM_DENSE_FILE_RATIO = float(os.getenv("STREAM_DENSE_FILE_RATIO", "0.25"))
-STREAM_DENSE_BATCH_ROWS = int(os.getenv("STREAM_DENSE_BATCH_ROWS", "16384"))
-STREAM_PARQUET_THRESHOLD = int(os.getenv("STREAM_PARQUET_THRESHOLD", "200000"))
-STREAM_PREFETCH_FILES = int(os.getenv("STREAM_PREFETCH_FILES", "6"))
-STREAM_DOWNLOAD_WORKERS = int(os.getenv("STREAM_DOWNLOAD_WORKERS", "4"))
+STREAM_DENSE_FILE_RATIO = _float("STREAM_DENSE_FILE_RATIO", 0.25)
+STREAM_DENSE_BATCH_ROWS = _int("STREAM_DENSE_BATCH_ROWS", 16384)
+STREAM_PARQUET_THRESHOLD = _int("STREAM_PARQUET_THRESHOLD", 200000)
+STREAM_PREFETCH_FILES = _int("STREAM_PREFETCH_FILES", 6)
+STREAM_DOWNLOAD_WORKERS = _int("STREAM_DOWNLOAD_WORKERS", 4)
 
 # --- Wide-model read/pull speed knobs (auto-scaled to the machine; env wins) ---
 # These tune ONLY the wide-model streaming path (output dim >= WIDE_OUTPUT_DIM_
@@ -120,26 +190,26 @@ def _wide_dense_batch_default():
 
 
 # Downloads are IO-bound, so cap at 8 to avoid diminishing returns / churn.
-WIDE_STREAM_DOWNLOAD_WORKERS = int(os.getenv("WIDE_STREAM_DOWNLOAD_WORKERS", str(min(8, max(2, _cpu_frac(0.75))))))
+WIDE_STREAM_DOWNLOAD_WORKERS = _int("WIDE_STREAM_DOWNLOAD_WORKERS", min(8, max(2, _cpu_frac(0.75))))
 # Keep the prefetch window ahead of the workers without ballooning tmpdir use.
-WIDE_STREAM_PREFETCH_FILES = int(os.getenv("WIDE_STREAM_PREFETCH_FILES", str(min(16, WIDE_STREAM_DOWNLOAD_WORKERS * 2))))
-WIDE_STREAM_DENSE_BATCH_ROWS = int(os.getenv("WIDE_STREAM_DENSE_BATCH_ROWS", str(_wide_dense_batch_default())))
+WIDE_STREAM_PREFETCH_FILES = _int("WIDE_STREAM_PREFETCH_FILES", min(16, WIDE_STREAM_DOWNLOAD_WORKERS * 2))
+WIDE_STREAM_DENSE_BATCH_ROWS = _int("WIDE_STREAM_DENSE_BATCH_ROWS", _wide_dense_batch_default())
 # 0/unset => compute adaptively at read time from available RAM and the model's
 # output width (see IsauraReader); a positive value pins the wide read batch.
-WIDE_READ_BATCH_ROWS = int(os.getenv("WIDE_READ_BATCH_ROWS", "0"))
+WIDE_READ_BATCH_ROWS = _int("WIDE_READ_BATCH_ROWS", 0)
 # Per-batch RAM target (fraction of available memory) used for that adaptive
 # calc, plus floor/ceiling clamps on the resulting row count.
-WIDE_READ_BATCH_MEM_FRACTION = float(os.getenv("WIDE_READ_BATCH_MEM_FRACTION", "0.10"))
-WIDE_READ_BATCH_ROWS_MIN = int(os.getenv("WIDE_READ_BATCH_ROWS_MIN", "5000"))
-WIDE_READ_BATCH_ROWS_MAX = int(os.getenv("WIDE_READ_BATCH_ROWS_MAX", "40000"))
+WIDE_READ_BATCH_MEM_FRACTION = _float("WIDE_READ_BATCH_MEM_FRACTION", 0.10)
+WIDE_READ_BATCH_ROWS_MIN = _int("WIDE_READ_BATCH_ROWS_MIN", 5000)
+WIDE_READ_BATCH_ROWS_MAX = _int("WIDE_READ_BATCH_ROWS_MAX", 40000)
 # Hard RAM ceiling per decoded batch, derived from each file's ACTUAL bytes/row
 # (parquet metadata) rather than an assumed cell size. This is the safety net
 # that bounds reads regardless of dtype: a model whose numeric outputs were
 # stored as text (e.g. eos4u6p, 3200 string cols) has a huge bytes/row, so the
 # stream auto-shrinks its batches; correctly-typed numeric models are unaffected.
-WIDE_READ_TARGET_BYTES = int(os.getenv("WIDE_READ_TARGET_BYTES", str(128 * 1024 * 1024)))
+WIDE_READ_TARGET_BYTES = _int("WIDE_READ_TARGET_BYTES", 128 * 1024 * 1024)
 
-WIDE_READ_SLICE = int(os.getenv("WIDE_READ_SLICE", "2000"))
+WIDE_READ_SLICE = _int("WIDE_READ_SLICE", 2000)
 
 # Memory-bounded ordered wide-read reorder (external bucket-sort). Rows are
 # scattered to on-disk "bucket" parquet files keyed by input position, then
@@ -148,15 +218,15 @@ WIDE_READ_SLICE = int(os.getenv("WIDE_READ_SLICE", "2000"))
 # gather-phase RAM unit. Keep it small: for a string-typed wide model (e.g.
 # eos4u6p, 3200 cols) a 50k-row bucket is ~8GB in pandas, a 5k-row one ~1GB.
 # (Effective span is max(this, ceil(n_inputs / WIDE_REORDER_MAX_OPEN_BUCKETS)).)
-WIDE_REORDER_BUCKET_ROWS = int(os.getenv("WIDE_REORDER_BUCKET_ROWS", "5000"))
-WIDE_REORDER_MAX_OPEN_BUCKETS = int(os.getenv("WIDE_REORDER_MAX_OPEN_BUCKETS", "256"))
-WIDE_REORDER_MIN_FREE_MB = int(os.getenv("WIDE_REORDER_MIN_FREE_MB", "2048"))
+WIDE_REORDER_BUCKET_ROWS = _int("WIDE_REORDER_BUCKET_ROWS", 5000)
+WIDE_REORDER_MAX_OPEN_BUCKETS = _int("WIDE_REORDER_MAX_OPEN_BUCKETS", 256)
+WIDE_REORDER_MIN_FREE_MB = _int("WIDE_REORDER_MIN_FREE_MB", 2048)
 
-CHECKPOINT_EVERY = int(os.getenv("CHECKPOINT_EVERY", "50000"))
+CHECKPOINT_EVERY = _int("CHECKPOINT_EVERY", 50000)
 
-PARQUET_ROW_GROUP_SIZE = int(os.getenv("PARQUET_ROW_GROUP_SIZE", "500000"))
+PARQUET_ROW_GROUP_SIZE = _int("PARQUET_ROW_GROUP_SIZE", 500000)
 # Fallback wide row-group size; used only if byte calibration can't run (empty batch).
-WIDE_PARQUET_ROW_GROUP_SIZE = int(os.getenv("WIDE_PARQUET_ROW_GROUP_SIZE", "10000"))
+WIDE_PARQUET_ROW_GROUP_SIZE = _int("WIDE_PARQUET_ROW_GROUP_SIZE", 10000)
 
 # Wide chunk file / row-group byte targets (Workstream 3). Row counts are derived
 # at write time from the first typed table's measured bytes/row (see ChunkState),
@@ -165,36 +235,33 @@ WIDE_PARQUET_ROW_GROUP_SIZE = int(os.getenv("WIDE_PARQUET_ROW_GROUP_SIZE", "1000
 # saturate the download pool/prefetch window, keeping the heavy single-threaded
 # decode fed — ~17% faster than 1 GB (4 files) on the widest models, and finer
 # for W4 pruning. 64 MB row groups = lowest read RAM (safest at high width).
-WIDE_TARGET_FILE_BYTES = int(os.getenv("WIDE_TARGET_FILE_BYTES", str(256 * 1024 * 1024)))
-WIDE_TARGET_ROWGROUP_BYTES = int(os.getenv("WIDE_TARGET_ROWGROUP_BYTES", str(64 * 1024 * 1024)))
-PARQUET_COMPRESSION = os.getenv("PARQUET_COMPRESSION", "zstd")
-PARQUET_COMPRESSION_LEVEL = int(os.getenv("PARQUET_COMPRESSION_LEVEL", "1"))
-PARQUET_DATA_PAGE_SIZE = int(os.getenv("PARQUET_DATA_PAGE_SIZE", "1048576"))
-WIDE_PARQUET_DATA_PAGE_SIZE = int(os.getenv("WIDE_PARQUET_DATA_PAGE_SIZE", "2097152"))
-WIDE_PARQUET_USE_DICTIONARY = os.getenv("WIDE_PARQUET_USE_DICTIONARY", "false").lower() in ("1", "true", "yes")
-WIDE_PARQUET_WRITE_STATISTICS = os.getenv("WIDE_PARQUET_WRITE_STATISTICS", "false").lower() in ("1", "true", "yes")
+WIDE_TARGET_FILE_BYTES = _int("WIDE_TARGET_FILE_BYTES", 256 * 1024 * 1024)
+WIDE_TARGET_ROWGROUP_BYTES = _int("WIDE_TARGET_ROWGROUP_BYTES", 64 * 1024 * 1024)
+PARQUET_COMPRESSION = _str("PARQUET_COMPRESSION", "zstd")
+PARQUET_COMPRESSION_LEVEL = _int("PARQUET_COMPRESSION_LEVEL", 1)
+PARQUET_DATA_PAGE_SIZE = _int("PARQUET_DATA_PAGE_SIZE", 1048576)
+WIDE_PARQUET_DATA_PAGE_SIZE = _int("WIDE_PARQUET_DATA_PAGE_SIZE", 2097152)
+WIDE_PARQUET_USE_DICTIONARY = _bool("WIDE_PARQUET_USE_DICTIONARY")
+WIDE_PARQUET_WRITE_STATISTICS = _bool("WIDE_PARQUET_WRITE_STATISTICS")
 
-MINIO_MULTIPART_THRESHOLD = int(os.getenv("MINIO_MULTIPART_THRESHOLD", str(8 * 1024 * 1024)))
-MINIO_MULTIPART_CHUNKSIZE = int(os.getenv("MINIO_MULTIPART_CHUNKSIZE", str(8 * 1024 * 1024)))
-MINIO_MAX_CONCURRENCY = int(os.getenv("MINIO_MAX_CONCURRENCY", "10"))
+MINIO_MULTIPART_THRESHOLD = _int("MINIO_MULTIPART_THRESHOLD", 8 * 1024 * 1024)
+MINIO_MULTIPART_CHUNKSIZE = _int("MINIO_MULTIPART_CHUNKSIZE", 8 * 1024 * 1024)
+MINIO_MAX_CONCURRENCY = _int("MINIO_MAX_CONCURRENCY", 10)
 # Files uploaded in parallel by `isaura push` (each one split into up to MINIO_MAX_CONCURRENCY
 # parallel parts). Lower it when the cloud answers "please reduce your request rate".
-PUSH_WORKERS = int(os.getenv("PUSH_WORKERS", "4"))
+PUSH_WORKERS = _int("PUSH_WORKERS", 4)
 # urllib3 connection-pool size for the boto3 S3 client. Default is botocore's 10,
 # which throttles concurrent transfers (each wide download worker can open up to
 # MINIO_MAX_CONCURRENCY part connections). Size it off the busiest path — the
 # wide download workers — plus headroom for the prefetch boundary.
-MINIO_MAX_POOL_CONNECTIONS = int(os.getenv(
-  "MINIO_MAX_POOL_CONNECTIONS",
-  str(WIDE_STREAM_DOWNLOAD_WORKERS * MINIO_MAX_CONCURRENCY + 8),
-))
+MINIO_MAX_POOL_CONNECTIONS = _int("MINIO_MAX_POOL_CONNECTIONS", WIDE_STREAM_DOWNLOAD_WORKERS * MINIO_MAX_CONCURRENCY + 8)
 
-BLOOM_FILENAME = os.getenv("BLOOM_FILENAME", "bloom.pkl")
+BLOOM_FILENAME = "bloom.pkl"  # layout: fixed (R2)
 INPUT_C = ["input", "smiles"]
-DEFAULT_BUCKET_NAME = os.getenv("DEFAULT_BUCKET_NAME", "isaura-public")
-DEFAULT_PRIVATE_BUCKET_NAME = os.getenv("DEFAULT_PRIVATE_BUCKET_NAME", "isaura-private")
-BATCH = int(os.getenv("BATCH", 10000))
-FLUSH_EVERY = os.getenv("FLUSH_EVERY", 10000)
+DEFAULT_BUCKET_NAME = _str("DEFAULT_BUCKET_NAME", "isaura-public")
+DEFAULT_PRIVATE_BUCKET_NAME = _str("DEFAULT_PRIVATE_BUCKET_NAME", "isaura-private")
+BATCH = _int("BATCH", 10000)
+FLUSH_EVERY = _int("FLUSH_EVERY", 10000)
 
 MKEYS = [
   "Status", "Deployment", "Source", "Source Type", "Task", "Subtask",
@@ -223,3 +290,13 @@ inspect_table_cloud = [
   {"key": "size", "name": "size", "justify": "right"},
   {"key": "chunks", "name": "chunks", "justify": "right"},
 ]
+
+
+if DEPRECATED_SHELL_NAMES:  # one line per process, so old names get renamed before they stop working
+  from isaura.logging import logger as _logger
+
+  _old = sorted(set(DEPRECATED_SHELL_NAMES))
+  _logger.warning(
+    "Old isaura setting names in your environment: " + ", ".join(_old) + ". Rename them to "
+    + ", ".join(new_name(n.split(" ")[0]) for n in _old) + "; old names stop working in the next release."
+  )

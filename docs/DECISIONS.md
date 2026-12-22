@@ -239,7 +239,13 @@ original error kept as its cause; the CLI catches it in one place, prints the me
 `configure.py`, the interactive `isaura configure` screens, still exits; tests `test_r1_*`). `MinioStore`, the reader and others exit the process;
 ersilia catches `Exception`, not exits. **Change:** raise exceptions; only `cli.py` exits.
 
-**R2. Configuration has side effects and surprises.** *Proposed.* Importing isaura writes
+**R2. Configuration has side effects and surprises.** *Done*, except the single settings object, which comes with the module split (S8)
+(December 2026: settings are `ISAURA_<NAME>` (`ISAURA_TEMP_DIR` for `STORE_DIRECTORY`); the shell
+wins over `~/.isaura/.env`; import writes nothing and leaves `os.environ` alone; old names work until
+the next release: silently in the file, with a warning in the shell, never from the shell for the
+generic `BATCH`, `TIMEOUT`, `FLUSH_EVERY`, `COLLECTION`, `STORE_DIRECTORY`; `isaura configure` writes
+the new names plus the old ones isaura 2.4 reads; a bad value fails naming the setting; bloom file,
+wide threshold and run_columns path are fixed; no built-in remote address; tests `test_r2_*`). Importing isaura writes
 `~/.isaura/.env` and lets it override shell variables; about 70 variables are parsed at import, some
 with generic names (`BATCH`, `TIMEOUT`, `STORE_DIRECTORY`), so an unrelated `BATCH=small` breaks
 `import isaura`; `TIMEOUT` becomes a string when set. Layout-defining values

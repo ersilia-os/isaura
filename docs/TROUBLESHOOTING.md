@@ -61,7 +61,7 @@ curl -s http://localhost:8080/health || true
 ### 3) Verify environment configuration
 
 ```bash
-env | egrep "MINIO_|NNS_|DEFAULT_BUCKET|CHECKPOINT|BLOOM|STORE_DIRECTORY" || true
+env | egrep "ISAURA_|MINIO_|NNS_|DEFAULT_BUCKET" || true
 ```
 
 If you rely on a `.env` file, confirm it is being loaded (or exported vars are set).
@@ -116,7 +116,7 @@ Some deployments persist local state under:
 rm -rf ~/isaura
 ```
 
-If your setup uses a different path, check `STORE_DIRECTORY` or your compose volumes.
+If your setup uses a different path, check `ISAURA_TEMP_DIR` or your compose volumes.
 
 ---
 
@@ -234,7 +234,7 @@ If the second run is still slow:
    free -h || true
    df -h
    ```
-4. Verify DuckDB temp dir is writable and has space (`STORE_DIRECTORY` / temp path).
+4. Verify DuckDB temp dir is writable and has space (`ISAURA_TEMP_DIR`, default `~/isaura/isaura-temp`).
 5. If ANN is enabled, ensure index is ready (see ANN section above).
 
 ---
@@ -275,7 +275,7 @@ Include:
 * Environment:
 
   ```bash
-  env | egrep "MINIO_|NNS_|DEFAULT_BUCKET|CHECKPOINT|BLOOM|STORE_DIRECTORY" || true
+  env | egrep "ISAURA_|MINIO_|NNS_|DEFAULT_BUCKET" || true
   ```
 * Running containers:
 

@@ -1,137 +1,102 @@
 # Configuration
 
-Isaura is configured primarily via environment variables. You can set them either:
+isaura reads its settings from two places, in this order (the first one found wins):
 
-- 🧾 in a `.env` file (recommended for local development), or
-- 💻 by exporting variables in your shell (`export ...`) for CI / production.
+1. 💻 your shell environment (`export ISAURA_...`), for CI or a one-off change;
+2. 🧾 the file `~/.isaura/.env`, written by `isaura configure`.
 
-> ℹ️ If `python-dotenv` is installed, Isaura can load `.env` automatically. Exported shell variables typically take precedence (depending on `load_dotenv(override=...)`).
+Anything not set uses the built-in default. Importing isaura only reads settings: it never
+creates or changes files, and it does not modify the process environment.
 
----
+Every setting is named `ISAURA_<NAME>`. A value that cannot be read (for example
+`ISAURA_PUSH_WORKERS=lots`) stops isaura with a message naming the setting.
 
-## 🚀 Minimal `.env` (local)
-
-Create a `.env` file in the repository root:
-
-```bash
-# Local MinIO (S3)
-MINIO_ENDPOINT=http://127.0.0.1:9000
-
-# NN / ANN service
-NNS_ENDPOINT=http://127.0.0.1:8080
-
-# Default buckets
-DEFAULT_BUCKET_NAME=isaura-public
-DEFAULT_PRIVATE_BUCKET_NAME=isaura-private
-
-# Local MinIO credentials
-MINIO_LOCAL_AK=minioadmin123
-MINIO_LOCAL_SK=minioadmin1234
-````
+> 🔁 **Renamed settings (isaura 2.5).** Settings used to have names without the `ISAURA_` prefix
+> (`MINIO_ENDPOINT`, `PUSH_WORKERS`, ...), and `STORE_DIRECTORY` is now `ISAURA_TEMP_DIR`. Until the
+> next release the old names still work:
+> - in `~/.isaura/.env` they are read silently; `isaura configure` writes the new names, plus the old
+>   ones under a comment so an older isaura sharing the file keeps working;
+> - in the shell they work with a warning that names the new setting. The generic old names
+>   `BATCH`, `TIMEOUT`, `FLUSH_EVERY`, `COLLECTION` and `STORE_DIRECTORY` are no longer read from the
+>   shell, since other programs use them too.
 
 ---
 
-## ☁️ Cloud configuration (optional)
+## 🚀 Local store
 
-If you want read/write access to Ersilia’s cloud buckets, set:
+The defaults match `isaura engine --start`, so a local-only setup needs no configuration.
 
 ```bash
-# Cloud endpoints
-MINIO_ENDPOINT_CLOUD=http://83.48.73.209:8080
-
-# Public bucket access
-MINIO_CLOUD_AK="<access_key>"
-MINIO_CLOUD_SK="<secret_key>"
-
-# Private bucket access
-MINIO_PRIV_CLOUD_AK="<access_key>"
-MINIO_PRIV_CLOUD_SK="<secret_key>"
+ISAURA_MINIO_ENDPOINT=http://127.0.0.1:9000
+ISAURA_MINIO_LOCAL_AK=minioadmin123
+ISAURA_MINIO_LOCAL_SK=minioadmin1234
+ISAURA_DEFAULT_BUCKET_NAME=isaura-public
+ISAURA_DEFAULT_PRIVATE_BUCKET_NAME=isaura-private
 ```
 
-> 🔒 Keep credentials out of git. Use `.env` locally and secret managers in production.
+## ☁️ Remote store
+
+Run `isaura configure --remote`. It asks for the remote address and keys and saves them to
+`~/.isaura/.env` (readable by you only). There is no built-in remote address: without one, remote
+commands stop and say to run `isaura configure --remote`.
+
+```bash
+ISAURA_MINIO_ENDPOINT_CLOUD=<remote address>
+ISAURA_MINIO_CLOUD_AK=<access key>        # isaura-public
+ISAURA_MINIO_CLOUD_SK=<secret key>
+ISAURA_MINIO_PRIV_CLOUD_AK=<access key>   # isaura-private
+ISAURA_MINIO_PRIV_CLOUD_SK=<secret key>
+```
+
+Each remote bucket uses its own key pair: `isaura-private` the private pair, every other bucket
+the public pair. A missing pair is an error; isaura never sends the local keys to the remote store.
+
+> 🔒 Keep credentials out of git.
 
 ---
 
-## 🧾 Environment variables
+## 🧾 Settings
 
-### 🧭 Core
+### 🧭 Stores and credentials
 
-| Variable               |                    Default | What it does                                                        |
-| ---------------------- | -------------------------: | ------------------------------------------------------------------- |
-| `MINIO_ENDPOINT`       |    `http://127.0.0.1:9000` | S3 endpoint for the local MinIO store.                              |
-| `MINIO_ENDPOINT_CLOUD` | `http://83.48.73.209:8080` | S3 endpoint for the cloud store (used by pull/push and cloud mode). |
-| `NNS_ENDPOINT`         |    `http://127.0.0.1:8080` | Base URL for the NN/ANN service (index + approximate retrieval).    |
-| `TIMEOUT`              |                     `3600` | Request timeout (seconds) for long-running network calls.           |
+| Setting                              | Default                 | What it does                                   |
+| ------------------------------------ | ----------------------- | ---------------------------------------------- |
+| `ISAURA_MINIO_ENDPOINT`              | `http://127.0.0.1:9000` | Address of the local store.                    |
+| `ISAURA_MINIO_LOCAL_AK` / `_SK`      | `minioadmin123` / `minioadmin1234` | Local store keys.                   |
+| `ISAURA_MINIO_ENDPOINT_CLOUD`        | none                    | Address of the remote store.                   |
+| `ISAURA_MINIO_CLOUD_AK` / `_SK`      | none                    | Remote keys for public buckets.                |
+| `ISAURA_MINIO_PRIV_CLOUD_AK` / `_SK` | none                    | Remote keys for `isaura-private`.              |
+| `ISAURA_DEFAULT_BUCKET_NAME`         | `isaura-public`         | Local public bucket.                           |
+| `ISAURA_DEFAULT_PRIVATE_BUCKET_NAME` | `isaura-private`        | Local private bucket.                          |
+| `ISAURA_TEMP_DIR`                    | `~/isaura/isaura-temp`  | Temporary files (created on first use).        |
 
-### 🪣 Buckets / namespaces
+### ⚡ Performance
 
-| Variable                      |          Default | What it does                                |
-| ----------------------------- | ---------------: | ------------------------------------------- |
-| `DEFAULT_BUCKET_NAME`         |  `isaura-public` | Default bucket for public precalculations.  |
-| `DEFAULT_PRIVATE_BUCKET_NAME` | `isaura-private` | Default bucket for private precalculations. |
+| Setting                         | Default | What it does                                                    |
+| ------------------------------- | ------: | --------------------------------------------------------------- |
+| `ISAURA_PUSH_WORKERS`           |     `4` | Files `push` uploads in parallel; lower it if throttled.        |
+| `ISAURA_CHECKPOINT_EVERY`       | `50000` | Molecules between Bloom filter checkpoints during a write.      |
+| `ISAURA_MAX_ROWS_PER_FILE`      | `10000` | Rows per chunk file for wide models when size calibration fails. |
+| `ISAURA_MINIO_MAX_CONCURRENCY`  |    `10` | Parallel parts per upload or download.                          |
 
-### 🔑 Credentials
+The `ISAURA_STREAM_*`, `ISAURA_WIDE_*`, `ISAURA_PARQUET_*` and `ISAURA_MINIO_MULTIPART_*` settings
+tune reads and writes further; see `isaura/const.py` for each one and its default.
 
-| Variable              |          Default | What it does                                    |
-| --------------------- | ---------------: | ----------------------------------------------- |
-| `MINIO_LOCAL_AK`      |  `minioadmin123` | Local MinIO access key.                         |
-| `MINIO_LOCAL_SK`      | `minioadmin1234` | Local MinIO secret key.                         |
-| `MINIO_CLOUD_AK`      |           `None` | Cloud access key for public bucket operations.  |
-| `MINIO_CLOUD_SK`      |           `None` | Cloud secret key for public bucket operations.  |
-| `MINIO_PRIV_CLOUD_AK` |           `None` | Cloud access key for private bucket operations. |
-| `MINIO_PRIV_CLOUD_SK` |           `None` | Cloud secret key for private bucket operations. |
+### 🔒 Fixed values
 
-### 🗂️ Storage & temp
+These decide how data is stored, so changing them would make existing data unreadable. They can no
+longer be set:
 
-| Variable          |                Default | What it does                                                               |
-| ----------------- | ---------------------: | -------------------------------------------------------------------------- |
-| `STORE_DIRECTORY` | `~/isaura/isaura-temp` | Local temp directory used for staging writes/reads and intermediate files. |
-
-### ⚡ Performance (read/write)
-
-| Variable            |   Default | What it does                                                   |
-| ------------------- | --------: | -------------------------------------------------------------- |
-| `MAX_ROWS_PER_FILE` |  `100000` | Max rows per parquet “chunk” written to the store.             |
-| `CHECKPOINT_EVERY`  |   `50000` | How frequently the writer persists bloom/index checkpoints.    |
-| `BATCH`             |   `10000` | Batch size for streaming inputs to the NN service.             |
-| `FLUSH_EVERY`       |   `10000` | Flush frequency for NN streaming inserts.                      |
-| `MAX_ROWS`          | `2000000` | Hard cap used by the writer for buffer/flush logic (internal). |
-| `PUSH_WORKERS`      |       `4` | Files `push` uploads in parallel; lower it if throttled.       |
-
-### 🔎 Indexing & deduplication
-
-| Variable              |     Default | What it does                                                              |
-| --------------------- | ----------: | ------------------------------------------------------------------------- |
-| `BLOOM_FILENAME`      | `bloom.pkl` | Bloom filter filename used for deduplication and “seen” tracking.         |
-| `MIN_NNS_RESULT_SIZE` |      `1000` | Minimum molecules required before ANN retrieval is enabled (approx mode). |
-
-### 🧪 Input headers
-
-| Variable  |              Default | What it does                                                         |
-| --------- | -------------------: | -------------------------------------------------------------------- |
-| `INPUT_C` | `["input","smiles"]` | Accepted input columns. Uses `input` if present, otherwise `smiles`. |
-
----
-
-## 🧰 Common setups
-
-### 🏠 Local-only development
-
-* ▶️ Start services: `isaura engine --start`
-* ✅ Use defaults for `MINIO_ENDPOINT`, buckets, and local credentials
-* 🔍 Prefer exact search first (don’t use `-nn`) until enough data exists
-
-### 🌍 Cloud read/write
-
-* ☁️ Set `MINIO_ENDPOINT_CLOUD`
-* 🔐 Export the correct cloud credentials (public and/or private)
-* 🧭 Use `--remote` where supported (or cloud-enabled Python classes)
+| Value                       | Fixed at                                  |
+| --------------------------- | ----------------------------------------- |
+| Bloom filter file           | `bloom.pkl`                               |
+| Wide-model threshold        | 100 output columns                        |
+| Column types file in models | `model/framework/columns/run_columns.csv` |
+| Accepted input headers      | `input`, else `smiles`                    |
 
 ---
 
 ## 🧷 Notes
 
-* 🔎 Approximate (ANN) search is available in the Python API but disabled in the CLI. It depends on the NNS service being running and an index being built.
-
----
-
+* 🔎 Approximate (ANN) search is available in the Python API but disabled in the CLI. It depends on
+  the NNS service (`ISAURA_NNS_ENDPOINT`, default `http://127.0.0.1:8080`) running and an index being built.

@@ -79,6 +79,9 @@ class _IsauraGroup(click.RichGroup):
   """R1: the library raises IsauraError; the CLI is the one place that prints it and exits 1."""
 
   def invoke(self, ctx):
+    from isaura.const import tighten_env_file
+
+    tighten_env_file()  # P11: owner-only secrets file (done here, not at import: R2)
     try:
       return super().invoke(ctx)
     except IsauraError as e:

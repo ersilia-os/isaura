@@ -1692,24 +1692,24 @@ def test_p11_configure_writes_env_owner_only(tmp_path):
   from isaura.configure import _write_env_file
   env = tmp_path / ".isaura" / ".env"
   _write_env_file(env, {"MINIO_CLOUD_SK": "secret"})
-  assert env.read_text() == "MINIO_CLOUD_SK=secret\n"
+  lines = env.read_text().splitlines()
+  assert lines[0] == "ISAURA_MINIO_CLOUD_SK=secret" and lines[-1] == "MINIO_CLOUD_SK=secret"  # R2: new + old
   assert env.stat().st_mode & 0o777 == 0o600
 
 
-def test_p11_const_creates_and_tightens_env_on_import(tmp_path):
-  # const.py runs at import, so exercise it in a child process with its own HOME.
+def test_p11_import_writes_nothing_and_the_cli_tightens_env(tmp_path):
+  # R2: importing isaura creates no file or folder; P11: the CLI makes an existing .env owner-only.
   import subprocess
   import sys
   env = dict(os.environ)
   env["HOME"] = str(tmp_path)
-  cmd = [sys.executable, "-c", "import isaura.const"]
-  subprocess.run(cmd, env=env, check=True)
+  subprocess.run([sys.executable, "-c", "import isaura.manage"], env=env, check=True)
+  assert sorted(p.name for p in tmp_path.iterdir()) == []
   cfg = tmp_path / ".isaura" / ".env"
-  assert cfg.stat().st_mode & 0o777 == 0o600
-  assert cfg.parent.stat().st_mode & 0o777 == 0o700
+  cfg.parent.mkdir(mode=0o775)
+  cfg.write_text("ISAURA_MINIO_CLOUD_SK=secret\n")
   cfg.chmod(0o664)
-  cfg.parent.chmod(0o775)
-  subprocess.run(cmd, env=env, check=True)
+  subprocess.run([sys.executable, "-m", "isaura.cli", "catalog"], env=env, capture_output=True)
   assert cfg.stat().st_mode & 0o777 == 0o600
   assert cfg.parent.stat().st_mode & 0o777 == 0o700
 

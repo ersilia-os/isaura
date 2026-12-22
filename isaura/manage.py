@@ -207,7 +207,7 @@ class IsauraWriter:
       self.bucket,
       self.base_prefix,
       self.tmpdir,
-      bloom_filename=os.getenv("BLOOM_FILENAME", BLOOM_FILENAME),
+      bloom_filename=BLOOM_FILENAME,
       load_index=not is_wide(self.output_dimension),
     )
     self.chunk_state = TrancheState(
@@ -475,7 +475,7 @@ class IsauraReader:
       self.bucket,
       self.base,
       self.tmpdir,
-      bloom_filename=os.getenv("BLOOM_FILENAME", BLOOM_FILENAME),
+      bloom_filename=BLOOM_FILENAME,
       load_index=False,
     )
     # C6: layout from the stored catalog.json first, GitHub only as a fallback.

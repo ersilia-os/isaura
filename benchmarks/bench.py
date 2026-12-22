@@ -88,7 +88,16 @@ def read_user_env():
     if line and not line.startswith("#") and "=" in line:
       k, v = line.split("=", 1)
       out[k.strip()] = v.strip().strip('"').strip("'")
+  # isaura >= 2.5 writes ISAURA_<NAME>; return every setting under its old name too.
+  for k, v in list(out.items()):
+    if k.startswith("ISAURA_"):
+      out.setdefault(k[len("ISAURA_"):], v)
   return out
+
+
+def with_new_names(settings):
+  """Old isaura setting names plus their ISAURA_ names, so any isaura version under test reads them."""
+  return {**settings, **{f"ISAURA_{k}": v for k, v in settings.items()}}
 
 
 def s3(server=None, endpoint=None, ak=BENCH_AK, sk=BENCH_SK):
@@ -206,8 +215,9 @@ def bench_home():
 
 def case_env(case):
   env = dict(os.environ)
-  env.update({
-    "HOME": str(bench_home()),
+  env["HOME"] = str(bench_home())
+  env["PYTHONUNBUFFERED"] = "1"
+  env.update(with_new_names({
     "MINIO_ENDPOINT": f"http://127.0.0.1:{SERVERS['local'][1]}",
     "MINIO_LOCAL_AK": BENCH_AK, "MINIO_LOCAL_SK": BENCH_SK,
     "MINIO_ENDPOINT_CLOUD": f"http://127.0.0.1:{SERVERS['cloud'][1]}",
@@ -215,16 +225,15 @@ def case_env(case):
     "MINIO_PRIV_CLOUD_AK": BENCH_AK, "MINIO_PRIV_CLOUD_SK": BENCH_SK,
     "DEFAULT_BUCKET_NAME": "isaura-public", "DEFAULT_PRIVATE_BUCKET_NAME": "isaura-private",
     "NNS_ENDPOINT": "http://127.0.0.1:9",  # closed port: pull's NNS post fails fast
-    "PYTHONUNBUFFERED": "1",
-  })
+  }))
   if case.target == "remote":
     if case.op not in ("pull", "read_api", "read_stream", "read_csv"):
       raise RuntimeError(f"{case.name}: only read-only ops may target the real remote store")
     user = read_user_env()
     for k in ("MINIO_ENDPOINT_CLOUD", "MINIO_CLOUD_AK", "MINIO_CLOUD_SK", "MINIO_PRIV_CLOUD_AK", "MINIO_PRIV_CLOUD_SK"):
       if k in user:
-        env[k] = user[k]
-  env.update(case.env)
+        env.update(with_new_names({k: user[k]}))
+  env.update(with_new_names(case.env))
   return env
 
 
