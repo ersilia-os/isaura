@@ -1239,3 +1239,51 @@ def test_r9_info_errors_exit_non_zero(s3, monkeypatch):
   assert _run_cli("info").exit_code == 0
   monkeypatch.setattr("isaura.const.MINIO_CLOUD_AK", "")
   assert _run_cli("info", "--remote").exit_code == 1
+
+
+# --- leftover temp folders from crashed runs are removed (R10) ---------------------------------------
+
+
+def _dead_pid():
+  import psutil
+
+  pid = 999_999
+  while psutil.pid_exists(pid):
+    pid += 1
+  return pid
+
+
+def test_r10_sweep_removes_only_leftovers(tmp_path):
+  import time as _time
+  from isaura.utils import sweep_stale_temp_dirs
+
+  def folder(name, age_s=0):
+    d = tmp_path / name
+    d.mkdir()
+    (d / "chunk.parquet").write_bytes(b"x" * 1000)
+    old = _time.time() - age_s
+    for p in (d / "chunk.parquet", d):
+      os.utime(p, (old, old))
+    return d
+
+  crashed = folder(f"isaura_reader_p{_dead_pid()}_abc")
+  running = folder(f"isaura_reader_p{os.getpid()}_def")
+  alive_other = folder("isaura_sinkw_p1_ghi")  # pid 1 always runs
+  legacy_old = folder("isaura_xfer_oldversion", age_s=25 * 3600)
+  legacy_recent = folder("isaura_xfer_stillbusy", age_s=3600)
+  unrelated = folder("not_isaura_stuff", age_s=99 * 3600)
+
+  n, freed = sweep_stale_temp_dirs(str(tmp_path))
+  assert (n, freed) == (2, 2000)
+  assert not crashed.exists() and not legacy_old.exists()
+  assert running.exists() and alive_other.exists() and legacy_recent.exists() and unrelated.exists()
+
+
+def test_r10_new_temp_folders_carry_the_process_id():
+  from isaura.utils import cleanup_temp_dir, make_temp
+
+  path = make_temp("isaura_reader_")
+  try:
+    assert os.path.basename(path).startswith(f"isaura_reader_p{os.getpid()}_")
+  finally:
+    cleanup_temp_dir(path)

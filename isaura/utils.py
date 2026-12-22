@@ -1,7 +1,9 @@
 import atexit
+import contextlib
 import math
 import os
 import psutil
+import re
 import shutil
 import tempfile
 import threading
@@ -101,8 +103,65 @@ def _cleanup_registered_temp_dirs():
     cleanup_temp_dir(path)
 
 
+_STALE_SWEPT = False
+_PID_IN_NAME = re.compile(r"^isaura_.*?_p(\d+)_")
+LEGACY_TEMP_MAX_AGE_S = 24 * 3600
+
+
+def _newest_mtime(path):
+  newest = os.path.getmtime(path)
+  for root, dirs, files in os.walk(path):
+    for name in dirs + files:
+      with contextlib.suppress(OSError):
+        newest = max(newest, os.lstat(os.path.join(root, name)).st_mtime)
+  return newest
+
+
+def _tree_bytes(path):
+  total = 0
+  for root, _, files in os.walk(path):
+    for name in files:
+      with contextlib.suppress(OSError):
+        total += os.lstat(os.path.join(root, name)).st_size
+  return total
+
+
+def sweep_stale_temp_dirs(directory=None, now=None):
+  """R10: delete isaura_* temp folders left by crashed or killed runs. Returns (count, bytes).
+
+  A folder named with its creator's process id is removed only when that process is gone;
+  a folder from an older version (no id) only when nothing in it changed for 24 hours."""
+  directory = directory or STORE_DIRECTORY
+  now = now or time.time()
+  removed, freed = 0, 0
+  try:
+    names = os.listdir(directory)
+  except OSError:
+    return 0, 0
+  for name in names:
+    path = os.path.join(directory, name)
+    if not name.startswith("isaura_") or not os.path.isdir(path) or os.path.islink(path):
+      continue
+    m = _PID_IN_NAME.match(name)
+    try:
+      if m:
+        if int(m.group(1)) == os.getpid() or psutil.pid_exists(int(m.group(1))):
+          continue
+      elif now - _newest_mtime(path) < LEGACY_TEMP_MAX_AGE_S:
+        continue
+      size = _tree_bytes(path)
+      shutil.rmtree(path)
+      removed, freed = removed + 1, freed + size
+    except OSError as e:
+      logger.debug(f"could not remove leftover temp folder {path}: {e}")
+  return removed, freed
+
+
 def make_temp(pref):
   """Create a uniquely named temporary directory inside STORE_DIRECTORY and track it for cleanup.
+
+  The name carries this process id, so a later run can tell a crashed run's leftovers from a
+  folder still in use. The first call in a process removes such leftovers (R10).
 
   Args:
       pref: Prefix for the directory name (e.g. "isaura_reader_").
@@ -110,8 +169,14 @@ def make_temp(pref):
   Returns:
       Absolute path to the created directory.
   """
+  global _STALE_SWEPT
   os.makedirs(STORE_DIRECTORY, exist_ok=True)
-  path = tempfile.mkdtemp(prefix=pref, dir=STORE_DIRECTORY)
+  if not _STALE_SWEPT:
+    _STALE_SWEPT = True
+    n, freed = sweep_stale_temp_dirs()
+    if n:
+      logger.info(f"Removed {n} leftover temporary folder(s) from earlier runs ({freed / 1024**2:,.0f} MB).")
+  path = tempfile.mkdtemp(prefix=f"{pref}p{os.getpid()}_", dir=STORE_DIRECTORY)
   with _TEMP_DIRS_LOCK:
     _TEMP_DIRS.add(path)
   return path

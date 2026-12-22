@@ -273,8 +273,10 @@ tracebacks; detect terminals.
 name, missing remote credentials, unknown project, bad credentials and no connection exit 1; "no
 models/projects found" stays 0; tests `test_r9_*`). Scripts could not detect failure.
 
-**R10. Temporary directories leak after a crash or kill.** *Proposed.* **Change:** remove stale
-`isaura_*` directories at start-up.
+**R10. Temporary directories leak after a crash or kill.** *Done* (December 2026: temp folders are
+named with their creator's process id; the first temp folder a process makes removes `isaura_*`
+folders whose process is gone, and folders from older versions (no id) untouched for 24 hours, then
+logs how much it freed; tests `test_r10_*`).
 
 ---
 
