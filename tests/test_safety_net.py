@@ -1765,3 +1765,33 @@ def test_s2_write_merges_access_tags_once_per_molecule(project, model, rows):
   assert tags == {**{mol(i): "public" for i in range(3)}, **{mol(i): "private" for i in (3, 4)}}
   raw = json.loads(store.client.get_object(Bucket=b, Key=f"{get_base(model, v)}/{ACCESS_FILE}")["Body"].read())
   assert len(raw) == 5  # one record per molecule
+
+
+@pytest.mark.parametrize("model,rows", KINDS)
+def test_s1_streamed_ordered_read_matches_the_small_read(project, model, rows, monkeypatch):
+  # S1: large reads (streamed, reordered on disk) return exactly what small reads return.
+  b, v = project["bucket"], project["version"]
+  write(model, v, b, rows(range(0, 20)))
+  write(model, v, b, rows(range(20, 40)))  # two chunks, so store order differs from input order
+  ask = [mol(i) for i in range(39, -1, -3)] + [mol(999), mol(5), mol(5)]
+  small = read(model, v, b, ask)
+  monkeypatch.setattr("isaura.manage.STREAM_PARQUET_THRESHOLD", 1)
+  big = read(model, v, b, ask)
+  pd.testing.assert_frame_equal(big, small)
+  assert list(big["input"]) == ask
+
+
+@pytest.mark.parametrize("model,rows", KINDS)
+def test_s1_copy_reads_through_the_reader(project, model, rows):
+  # S1: copy uses the reader's engine; a tagged molecule with no stored row is skipped.
+  b, v, store = project["bucket"], project["version"], project["store"]
+  write(model, v, b, rows(range(6)))
+  tags = [{"input": mol(i), "access": "public"} for i in [*range(6), 99]]
+  with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+    json.dump(tags, f)
+  store.upload_file(f.name, b, f"{get_base(model, v)}/{ACCESS_FILE}")
+  os.remove(f.name)
+  with IsauraCopy(model_id=model, model_version=v, bucket=b) as c:
+    assert c.copy() == (0, 6)
+  ids = [mol(i) for i in range(6)]
+  pd.testing.assert_frame_equal(read(model, v, LOCAL_PUB, ids), read(model, v, b, ids))

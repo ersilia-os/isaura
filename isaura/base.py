@@ -7,7 +7,7 @@ from boto3.s3.transfer import TransferConfig
 from pybloom_live import ScalableBloomFilter
 from isaura.const import (
   MINIO_ENDPOINT, MINIO_LOCAL_AK, MINIO_LOCAL_SK, MAX_ROWS, CHECKPOINT_EVERY, BLOOM_FILENAME,
-  ACCESS_FILE, CATALOG_FILE, INDEX_FILE, STREAM_PARQUET_THRESHOLD, DEFAULT_BUCKET_NAME as pub_bucket,
+  ACCESS_FILE, CATALOG_FILE, INDEX_FILE, DEFAULT_BUCKET_NAME as pub_bucket,
   DEFAULT_PRIVATE_BUCKET_NAME as priv_bucket, MINIO_MULTIPART_THRESHOLD, MINIO_MULTIPART_CHUNKSIZE,
   MINIO_MAX_CONCURRENCY, MINIO_MAX_POOL_CONNECTIONS, WIDE_TARGET_FILE_BYTES, WIDE_TARGET_ROWGROUP_BYTES,
 )
@@ -18,10 +18,8 @@ from isaura.utils import (
 )
 from isaura.parquet import (
   is_wide, chunk_row_limit, chunk_write_batch_rows, parquet_writer_kwargs, build_typed_array,
-  resolve_copy_types, list_parquet_keys,
+  resolve_copy_types,
 )
-from isaura.query import query_batched
-from isaura.stream import stream_parquet_filtered
 from isaura.nns import nns_enabled, post_apprx
 from isaura.metadata import fetch_schema_from_github, output_dimension_from_metadata
 
@@ -1495,48 +1493,6 @@ class _BaseTransfer:
     except Exception as e:
       logger.error(f"{e}. Possible causes -> 1. No project 2. Incorrect model id or version")
 
-  def select_rows_batched(self, wanted, input_col="input", batch_size=10000):
-    """Yield DataFrames of matching rows in batches, switching strategy based on query size.
-
-    For large queries (>= STREAM_PARQUET_THRESHOLD inputs) uses incremental
-    Parquet streaming to avoid loading all chunk files into DuckDB at once.
-    For smaller queries uses DuckDB directly.
-
-    Args:
-        wanted: List of molecule SMILES to look up.
-        input_col: Column name to filter on (default "input").
-        batch_size: Number of rows per yielded DataFrame.
-
-    Yields:
-        DataFrames of matching rows.
-    """
-    n = len(wanted) if hasattr(wanted, "__len__") else None
-    logger.debug(
-      f"[select_rows_batched] starting n={n} input_col={input_col} batch_size={batch_size} bucket={self.bucket}"
-    )
-    source = None
-    try:
-      if n is not None and n >= STREAM_PARQUET_THRESHOLD:
-        prefix = hive_prefix(self.base) + "/"
-        logger.debug(f"[select_rows_batched] streaming mode n={n} bucket={self.bucket} prefix={prefix}")
-        source = stream_parquet_filtered(
-          self.store, self.bucket, prefix, wanted, header=input_col, batch_size=batch_size
-        )
-      else:
-        files = list_parquet_keys(self.store, self.bucket, self.base)
-        logger.debug(
-          f"[select_rows_batched] duckdb mode n={n} bucket={self.bucket} files={(len(files) if isinstance(files, list) else files)}"
-        )
-        source = query_batched(
-          self.duck.con, input_col, wanted, files, batch_size=batch_size, tmpdir=self.tmpdir
-        )
-      for chunk in source:
-        yield chunk
-    finally:
-      close = getattr(source, "close", None)
-      if close is not None:
-        close()
-
   def _pull_batched(self, chunks, source_schema=None):
     """Write an iterable of DataFrames to the local bucket and register with the NNS service.
 
@@ -1590,7 +1546,7 @@ class _BaseTransfer:
     )
     return (tp, 0)
 
-  def _copy(self, meta_list):
+  def _copy(self, meta_list, read_rows):
     """Route rows from the source bucket to the public and/or private buckets based on access metadata.
 
     Reads all rows for the wanted inputs, splits them by access level ("private" →
@@ -1599,6 +1555,7 @@ class _BaseTransfer:
 
     Args:
         meta_list: List of dicts with "input" and "access" keys defining routing.
+        read_rows: Callable(wanted) yielding DataFrames of the stored rows, any order.
 
     Returns:
         Tuple of (rows_written_to_private, rows_written_to_public).
@@ -1654,7 +1611,7 @@ class _BaseTransfer:
       else None
     )
     tp, tu, n_batches = (0, 0, 0)
-    for df in self.select_rows_batched(all_wanted):
+    for df in read_rows(all_wanted):
       if df is None or df.empty:
         continue
       n_batches += 1

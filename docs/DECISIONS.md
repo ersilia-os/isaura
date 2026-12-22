@@ -306,7 +306,7 @@ logs how much it freed; tests `test_r10_*`).
 
 *Decided* (22 December 2026): all go except S7. Order: S10, S11, S6, S9, S5, S4, S2+S3, S1, S8.
 
-**S1. One read engine instead of six combinations.** *Decided: go.* Half done by C3 (`read()` and
+**S1. One read engine instead of six combinations.** *Done.* Large narrow ordered reads use the same on-disk reorder as wide reads (`stream_parquet_filtered_ordered` removed); `read()` collects `read_batched()`; `copy` reads through `IsauraReader` (wide location index, old molecule column names; a tagged molecule with no row is skipped with one warning). Bench, narrow 1.35 M, old → new: read 85.7 s / 3,434 MB → 86.7 s / 3,444 MB; read to CSV 120.9 s / 3,604 MB → 98.3 s / 3,453 MB. Peak memory is the chunk streaming, not the reorder. Was: Half done by C3 (`read()` and
 `read_batched()` share one path); left: the bounded reorder for large narrow reads, and transfers reuse
 the reader's engine choice. `read()`, `read_batched(ordered=True/False)` ×
 DuckDB / stream / wide. `read()` becomes `concat(read_batched())`; one source iterator per mode; the

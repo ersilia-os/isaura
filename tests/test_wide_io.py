@@ -9,7 +9,6 @@ pa = pytest.importorskip("pyarrow")
 from isaura.base import ChunkState, _BaseTransfer, LocationSink, build_location_index
 from isaura.const import MAX_ROWS, MAX_ROWS_PER_FILE
 from isaura.parquet import chunk_row_limit
-from isaura.stream import stream_parquet_filtered_ordered
 from isaura.manage import IsauraReader, IsauraWriter
 from isaura.stream import stream_parquet_filtered
 
@@ -592,10 +591,10 @@ def test_reader_read_streaming_mode_skips_duckdb(monkeypatch):
     lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("duckdb path should not run")),
   )
 
-  def fake_ordered_stream(*args, **kwargs):
-    yield pd.DataFrame([{"input": "a", "x": 1.5}, {"input": "b", "x": 2.5}])
+  def fake_stream(*args, **kwargs):  # store order, not input order: S1 reorders on disk
+    yield pd.DataFrame([{"input": "b", "x": 2.5}, {"input": "a", "x": 1.5}])
 
-  monkeypatch.setattr("isaura.manage.stream_parquet_filtered_ordered", fake_ordered_stream)
+  monkeypatch.setattr("isaura.manage.stream_parquet_filtered", fake_stream)
 
   reader = IsauraReader(
     model_id="m", model_version="v1", bucket="bucket", input_csv="unused.csv", approximate=False
@@ -604,6 +603,7 @@ def test_reader_read_streaming_mode_skips_duckdb(monkeypatch):
   out = reader.read(df=df)
 
   assert list(out["input"]) == ["a", "b"]
+  assert list(out["x"]) == [1.5, 2.5]
 
 
 def test_reader_read_batched_streaming_mode_skips_duckdb(monkeypatch, tmp_path):
@@ -637,68 +637,21 @@ def test_reader_read_batched_streaming_mode_skips_duckdb(monkeypatch, tmp_path):
     lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("duckdb path should not run")),
   )
 
-  def fake_ordered_stream(*args, **kwargs):
-    yield pd.DataFrame([{"input": "a", "x": 1.5}])
+  def fake_stream(*args, **kwargs):
     yield pd.DataFrame([{"input": "b", "x": 2.5}])
+    yield pd.DataFrame([{"input": "a", "x": 1.5}])
 
-  monkeypatch.setattr("isaura.manage.stream_parquet_filtered_ordered", fake_ordered_stream)
+  monkeypatch.setattr("isaura.manage.stream_parquet_filtered", fake_stream)
 
   reader = IsauraReader(
     model_id="m", model_version="v1", bucket="bucket", input_csv="unused.csv", approximate=False
   )
   out = tmp_path / "out.csv"
   df = pd.DataFrame([{"input": "a"}, {"input": "b"}])
-  chunks = list(reader.read_batched(output_csv=str(out), df=df))
+  chunks = list(reader.read_batched(batch_size=1, output_csv=str(out), df=df))
 
   assert list(pd.read_csv(out)["input"]) == ["a", "b"]
   assert [list(chunk["input"]) for chunk in chunks] == [["a"], ["b"]]
-
-
-def test_base_transfer_select_rows_batched_streaming_mode_skips_duckdb(monkeypatch):
-  class FakeStore:
-    endpoint = "http://127.0.0.1:9000"
-    access = "a"
-    secret = "s"
-
-    def __init__(self, *args, **kwargs):
-      pass
-
-    def require_bucket(self, bucket):
-      return None
-
-    def ensure_bucket(self, bucket):
-      return None
-
-    def download_file(self, *args, **kwargs):
-      raise AssertionError("download_file should not run in this unit test")
-
-  class FakeDuck:
-    def __init__(self, *args, **kwargs):
-      self.con = object()
-
-  class FakeBloom:
-    def __init__(self, *args, **kwargs):
-      pass
-
-  monkeypatch.setattr("isaura.base.MinioStore", FakeStore)
-  monkeypatch.setattr("isaura.base.DuckDBMinio", FakeDuck)
-  monkeypatch.setattr("isaura.base.BloomIndex", FakeBloom)
-  monkeypatch.setattr("isaura.base.STREAM_PARQUET_THRESHOLD", 1)
-  monkeypatch.setattr(
-    "isaura.base.query_batched",
-    lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("duckdb path should not run")),
-  )
-
-  def fake_stream(*args, **kwargs):
-    yield pd.DataFrame([{"input": "a", "x": 1.5}])
-
-  monkeypatch.setattr("isaura.base.stream_parquet_filtered", fake_stream)
-
-  transfer = _BaseTransfer("m", "v1", "bucket")
-  chunks = list(transfer.select_rows_batched(["a"]))
-
-  assert len(chunks) == 1
-  assert list(chunks[0]["input"]) == ["a"]
 
 
 def test_streaming_csv_sink_writes_one_unquoted_header(tmp_path):
@@ -1246,56 +1199,6 @@ def test_writer_buffers_rows_until_flush(monkeypatch):
   assert writer.core.buffers == []
   assert list(flushed["df"]["input"]) == ["a", "b"]
   assert flushed["schema_cols"] == ["input", "x"]
-
-
-def test_stream_parquet_filtered_ordered_handles_single_missing(monkeypatch):
-  def fake_stream(*args, **kwargs):
-    yield pd.DataFrame([{"input": "b", "x": 2.0}, {"input": "a", "x": 1.0}])
-    yield pd.DataFrame([{"input": "d", "x": 4.0}])
-
-  monkeypatch.setattr("isaura.stream.stream_parquet_filtered", fake_stream)
-
-  chunks = list(
-    stream_parquet_filtered_ordered(
-      store=None,
-      bucket="bucket",
-      prefix="prefix",
-      wanted=["a", "missing", "b", "d"],
-      header="input",
-      batch_size=10,
-    )
-  )
-
-  out = pd.concat(chunks, ignore_index=True)
-  assert list(out["input"]) == ["a", "missing", "b", "d"]
-  assert pd.isna(out.loc[1, "x"])
-
-
-def test_stream_parquet_filtered_ordered_closes_inner_stream_on_early_completion(monkeypatch):
-  closed = {"value": False}
-
-  def fake_stream(*args, **kwargs):
-    try:
-      yield pd.DataFrame([{"input": "a", "x": 1.0}])
-      yield pd.DataFrame([{"input": "b", "x": 2.0}])
-    finally:
-      closed["value"] = True
-
-  monkeypatch.setattr("isaura.stream.stream_parquet_filtered", fake_stream)
-
-  chunks = list(
-    stream_parquet_filtered_ordered(
-      store=None,
-      bucket="bucket",
-      prefix="prefix",
-      wanted=["a"],
-      header="input",
-      batch_size=10,
-    )
-  )
-
-  assert list(pd.concat(chunks, ignore_index=True)["input"]) == ["a"]
-  assert closed["value"] is True
 
 
 def test_reader_tempdir_is_cleaned_when_instance_is_collected(monkeypatch, tmp_path):

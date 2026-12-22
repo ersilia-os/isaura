@@ -10,7 +10,7 @@ from isaura.parquet import (  # noqa: F401
   list_parquet_keys, parquet_writer_kwargs, resolve_write_types, resolve_copy_types,
 )
 from isaura.query import query, query_batched  # noqa: F401
-from isaura.stream import stream_parquet_filtered, stream_parquet_filtered_ordered  # noqa: F401
+from isaura.stream import stream_parquet_filtered  # noqa: F401
 from isaura.nns import (  # noqa: F401
   build_index_status, ensure_index_ready, get_apprx,
   group_inputs, post_apprx, start_build_index,

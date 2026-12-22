@@ -28,7 +28,7 @@ from isaura.parquet import (
   chunk_row_limit, is_wide, parquet_writer_kwargs, resolve_write_types, list_parquet_keys,
 )
 from isaura.query import query_batched
-from isaura.stream import stream_parquet_filtered, stream_parquet_filtered_ordered
+from isaura.stream import stream_parquet_filtered
 from isaura.nns import get_apprx, group_inputs, require_nns
 from isaura.metadata import fetch_schema_from_github
 from isaura.progress import ReadProgress, StreamingCsvSink
@@ -474,6 +474,7 @@ class IsauraReader:
     ordered=True: one row per input, in input order, repeats repeated, first stored copy wins,
     blank rows for misses. ordered=False: found rows only, any order (pull).
     Strategy: "wide" streams chunk files; "stream" for >= STREAM_PARQUET_THRESHOLD inputs; else DuckDB.
+    Ordered streams are reordered on disk (_reorder_external); DuckDB reads are small, reordered in memory.
     """
     prefix = hive_prefix(self.base) + "/"
     if self.wide_model:
@@ -486,14 +487,10 @@ class IsauraReader:
       return self._reorder_external(wanted, header, raw, wbs) if ordered else raw
     if len(wanted) >= STREAM_PARQUET_THRESHOLD:
       logger.debug(f"[read] streaming n={len(wanted)} bucket={self.bucket}")
-      if ordered:
-        return stream_parquet_filtered_ordered(
-          self.store, self.bucket, prefix, wanted, header=header, batch_size=batch_size,
-          progress=progress, fetch=fetch, found=found,
-        )
-      return _track_found(stream_parquet_filtered(
+      raw = _track_found(stream_parquet_filtered(
         self.store, self.bucket, prefix, fetch, header=header, batch_size=batch_size, progress=progress,
       ), header, found)
+      return self._reorder_external(wanted, header, raw, batch_size) if ordered else raw  # S1: bounded memory
     logger.debug(f"[read] duckdb n={len(wanted)} bucket={self.bucket}")
     if fetch:
       files = list_parquet_keys(self.store, self.bucket, self.base)
@@ -668,15 +665,15 @@ class IsauraReader:
       yield ordered.iloc[start : start + batch_size].copy()
 
   def _reorder_external(self, wanted, header, source_iter, batch_size=10000):
-    """Reorder streamed rows to wanted order with bounded memory (external sort).
+    """Reorder streamed rows to wanted order with bounded memory (external sort): wide reads and large
+    narrow reads (S1).
 
     Consumes ``source_iter`` — DataFrames of found rows in arbitrary store order
     (e.g. from stream_parquet_filtered) — and yields DataFrames in exact
     ``wanted`` order, batch_size rows at a time. Rows are scattered to on-disk
     "bucket" Parquet files keyed by input position (Pass A), then gathered one
     bucket at a time in order (Pass B), so peak RAM is ~one bucket rather than
-    the full result set. This is the memory-safe replacement for
-    concat + _reorder on wide models.
+    the full result set.
 
     Guarantees: output has exactly len(wanted) rows; misses appear as
     None-filled rows in their input position; duplicate inputs are emitted once
@@ -816,7 +813,7 @@ class IsauraReader:
     """Retrieve stored outputs and return them as a DataFrame (or write to CSV).
 
     C3/C4: one row per non-blank input, in input order, repeats repeated; molecules that are
-    not stored come back as blank rows (input filled) with one warning.
+    not stored come back as blank rows (input filled) with one warning. S1: read_batched, collected.
 
     Args:
         output_csv: Optional path to write results to. If set, returns empty DataFrame.
@@ -825,45 +822,12 @@ class IsauraReader:
     Returns:
         DataFrame of results, or empty DataFrame if written to output_csv.
     """
-    t0, wanted, header, unstored = self._prepare_read(df=df)
-    if not wanted:
-      logger.debug("[read] no inputs — returning empty frame")
+    if output_csv:
+      for _ in self.read_batched(output_csv=output_csv, df=df):
+        pass
       return pd.DataFrame()
-    try:
-      total_rows = 0
-      n_chunks = 0
-      with ReadProgress(total_inputs=len(wanted), console=logger.console, description=f"Reading [bold]{self.model_id}[/bold] → [bold]{self.bucket}[/bold]") as progress:
-        parts = []
-        for chunk in self._rows(wanted, unstored, header, 10000, True, progress):
-          n_chunks += 1
-          parts.append(chunk)
-          total_rows += len(chunk)
-          progress.update(
-            stage="scanning", emitted_rows=total_rows, unresolved=max(0, len(wanted) - total_rows)
-          )
-        result = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
-        del parts
-      if output_csv and not result.empty:
-        logger.debug(f"[read] writing csv to {output_csv}")
-        with StreamingCsvSink(output_csv) as sink:
-          sink.write_df(result)
-        out = pd.DataFrame()
-      elif output_csv:
-        out = pd.DataFrame()
-      else:
-        out = result
-      elapsed = time.time() - t0
-      logger.debug(f"Query successfully fetched for a given inputs in {elapsed:.2f} sec")
-    except IsauraError:
-      raise
-    except Exception as e:
-      raise IsauraError(f"Read failed: {e}") from e
-    rate = total_rows / elapsed if elapsed > 0 and total_rows else 0.0
-    logger.debug(
-      f"[read] done model={self.pref} inputs={len(wanted)} matched={total_rows} "
-      f"chunks={n_chunks} elapsed={time.time() - t0:.2f}s rate={rate:.1f}/s rss={rss_mb():.0f}MB"
-    )
-    return out
+    parts = list(self.read_batched(df=df))
+    return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
 
   def read_batched(self, batch_size=10000, output_csv=None, df=None, ordered=True):
     """Retrieve stored outputs as a generator of DataFrames, optionally writing to CSV.
@@ -882,9 +846,10 @@ class IsauraReader:
     Yields:
         DataFrames of matching rows in batch_size chunks.
     """
-    t0, wanted, header, unstored = self._prepare_read(df=df)
+    note = "they come back as blank rows" if ordered else "they are skipped"
+    t0, wanted, header, unstored = self._prepare_read(df=df, missing_note=note)
     if not wanted:
-      logger.info("[read_batched] no inputs — returning")
+      logger.debug("[read_batched] no inputs — returning")
       return
     total_rows = 0
     n_chunks = 0
@@ -966,7 +931,12 @@ class IsauraCopy(_BaseTransfer):
     """Run the copy operation. Loads access metadata and routes rows to the right buckets."""
     logger.debug(f"[copy] starting model={self.model_id} v={self.model_version} bucket={self.bucket}")
     _, meta = self._load_metadata()
-    return self._copy(meta)
+    return self._copy(meta, self._read_rows)
+
+  def _read_rows(self, wanted):
+    """Stored rows for `wanted`, any order: the reader's engine (wide index, stream or DuckDB; S1)."""
+    with IsauraReader(self.model_id, self.model_version, None, False, bucket=self.bucket) as r:
+      yield from r.read_batched(df=pd.DataFrame({"input": wanted}), ordered=False)
 
 
 class IsauraMolRemover:
