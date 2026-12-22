@@ -96,7 +96,10 @@ The inflated public index also makes `push` add private keys to the cloud public
 public ([manage.py:243](../isaura/manage.py#L243)); a failed tag upload is ignored. **Change:**
 accept only `public`/`private`, fail on anything else. Behaviour change: yes, for broken metadata.
 
-**P4. `isaura create` on an existing project overwrites its access level.** *Proposed.* Re-running it
+**P4. `isaura create` on an existing project overwrites its access level.** *Done* (December 2026: a
+project that holds data keeps its access level and `create` with another level fails; the same level
+only reports that the project exists; an empty bucket can still be given one; names must follow the
+S3 rules; tests `test_p4_*`). Re-running it
 with `--access public` silently turns a private project public
 ([cli.py:156](../isaura/cli.py#L156)). **Change:** refuse if the project exists with another access
 level; validate names against S3 rules (lowercase, 3–63 characters). Behaviour change: yes.

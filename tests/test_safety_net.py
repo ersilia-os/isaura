@@ -1102,3 +1102,55 @@ def test_c15_persist_has_no_output_dir_option():
   r = CliRunner().invoke(cli, ["persist", "-m", "eosnarw", "-pn", "x", "-o", "/tmp/x"])
   assert r.exit_code != 0 and "No such option" in r.output
   assert "--output-dir" not in CliRunner().invoke(cli, ["persist", "--help"]).output
+
+
+# --- create never changes an existing project's access level (P4) -----------------------------------
+
+
+def _create(name, access):
+  from click.testing import CliRunner
+  from isaura.cli import cli
+
+  r = CliRunner().invoke(cli, ["create", "-pn", name, "--access", access])
+  r.text = " ".join(re.sub(r"\x1b\[[0-9;]*m", "", r.output).split())  # no colours or line wraps
+  return r
+
+
+def _stored_access(store, bucket, tmp_path):
+  local = tmp_path / f"{uuid.uuid4().hex}.json"
+  store.download_file(bucket, ACCESS_FILE, str(local))
+  return json.loads(local.read_text())["access"]
+
+
+def test_p4_create_keeps_the_access_of_a_project_with_data(s3, tmp_path):
+  name = f"p4-{uuid.uuid4().hex[:8]}"
+  assert _create(name, "private").exit_code == 0
+  s3.client.put_object(Bucket=name, Key="eosnarw/v1/catalog.json", Body=b"{}")
+  r = _create(name, "public")
+  assert r.exit_code != 0 and "cannot be changed" in r.text
+  assert _stored_access(s3, name, tmp_path) == "private"
+  r = _create(name, "private")  # same access: harmless
+  assert r.exit_code == 0 and "already exists" in r.text
+  assert _stored_access(s3, name, tmp_path) == "private"
+
+
+def test_p4_project_with_data_and_no_access_file_counts_as_public(s3):
+  name = f"p4-{uuid.uuid4().hex[:8]}"
+  s3.ensure_bucket(name)
+  s3.client.put_object(Bucket=name, Key="eosnarw/v1/catalog.json", Body=b"{}")
+  r = _create(name, "private")
+  assert r.exit_code != 0 and "access=public" in r.text
+
+
+def test_p4_create_on_an_empty_existing_bucket_sets_its_access(s3, tmp_path):
+  name = f"p4-{uuid.uuid4().hex[:8]}"
+  s3.ensure_bucket(name)
+  assert _create(name, "private").exit_code == 0
+  assert _stored_access(s3, name, tmp_path) == "private"
+
+
+@pytest.mark.parametrize("name", ["My-Project", "my_project", "ab", "-abc", "abc-", "a" * 64, "a.b.c"])
+def test_p4_create_rejects_names_s3_does_not_allow(s3, name):
+  r = _create(name, "public")
+  assert r.exit_code != 0 and "Invalid project name" in r.text
+  assert name not in {b["Name"] for b in s3.client.list_buckets()["Buckets"]}

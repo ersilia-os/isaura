@@ -157,18 +157,42 @@ def create(project_name, access):
   import re
   import json
   import tempfile
-  from isaura.base import MinioStore
+  from botocore.exceptions import ClientError
+  from isaura.base import MinioStore, bucket_access
   from isaura.const import (
     MINIO_ENDPOINT, MINIO_LOCAL_AK, MINIO_LOCAL_SK,
     DEFAULT_BUCKET_NAME, DEFAULT_PRIVATE_BUCKET_NAME, ACCESS_FILE,
   )
-  if not re.fullmatch(r"[a-zA-Z0-9-]+", project_name):
-    console.print("[red]Invalid project name.[/] Only alphanumeric characters and [bold]-[/bold] are allowed.")
+  # S3 bucket rules: 3-63 characters, lowercase letters, digits and -, letter or digit at both ends
+  if not re.fullmatch(r"[a-z0-9][a-z0-9-]{1,61}[a-z0-9]", project_name):
+    console.print(
+      "[red]Invalid project name.[/] Use 3 to 63 characters: lowercase letters, digits and "
+      "[bold]-[/bold], starting and ending with a letter or digit."
+    )
     sys.exit(1)
   if project_name in (DEFAULT_BUCKET_NAME, DEFAULT_PRIVATE_BUCKET_NAME):
     console.print(f"[red]The name [bold]{project_name}[/bold] is reserved and cannot be used.[/]")
     sys.exit(1)
   store = MinioStore(endpoint=MINIO_ENDPOINT, access=MINIO_LOCAL_AK, secret=MINIO_LOCAL_SK)
+  try:
+    store.client.head_bucket(Bucket=project_name)
+    exists = True
+  except ClientError as e:
+    if e.response.get("Error", {}).get("Code") not in ("404", "NoSuchBucket"):
+      raise
+    exists = False
+  if exists and next(iter(store.list_keys(project_name, "")), None) is not None:
+    # P4: a project with data keeps its access level (absent access.json means public)
+    with tempfile.TemporaryDirectory() as tmp:
+      current = bucket_access(store, project_name, tmp)
+    if current != access:
+      console.print(
+        f"[red]Project [bold]{project_name}[/bold] already exists with access=[bold]{current}[/bold].[/] "
+        "Its access level cannot be changed. Use another project name, or destroy this project first."
+      )
+      sys.exit(1)
+    console.print(f"[green]Project [bold]{project_name}[/bold] already exists with access=[bold]{access}[/bold].[/]")
+    return
   store.ensure_bucket(project_name)
   with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
     json.dump({"access": access}, f)
