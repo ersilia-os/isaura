@@ -61,8 +61,8 @@ def test_tranche_flush_handles_wide_rows_without_full_frame(tmp_path):
     rows.append(row)
   cols = list(rows[0].keys())
 
-  tranche.flush(rows[:3], cols)
-  tranche.flush(rows[3:], cols)
+  tranche.flush(pd.DataFrame(rows[:3]), cols)
+  tranche.flush(pd.DataFrame(rows[3:]), cols)
 
   key, key2 = _chunk_files(tmp_path)
   out = pq.read_table(key).to_pandas()
@@ -86,8 +86,8 @@ def test_tranche_flush_df_handles_wide_rows_with_immutable_chunks(tmp_path):
   df = pd.DataFrame(rows)
   cols = list(df.columns)
 
-  tranche.flush_df(df.iloc[:3], cols)
-  tranche.flush_df(df.iloc[3:], cols)
+  tranche.flush(df.iloc[:3], cols)
+  tranche.flush(df.iloc[3:], cols)
 
   key1, key2 = _chunk_files(tmp_path)
   out1 = pq.read_table(key1).to_pandas()
@@ -120,7 +120,7 @@ def test_tranche_flush_supports_heterogeneous_column_types(tmp_path):
   ]
   cols = ["input", "mixed", "payload", "blob", "flag"]
 
-  tranche.flush(rows, cols)
+  tranche.flush(pd.DataFrame(rows), cols)
 
   (key,) = _chunk_files(tmp_path)
   out = pq.read_table(key).to_pandas()
@@ -163,7 +163,7 @@ def test_wide_chunk_writes_full_chunks_then_one_partial(tmp_path):
   tranche.max_rows = 4
   cols = ["input"] + [f"d{j}" for j in range(150)]
   for i in range(13):
-    tranche.flush(_wide_chunk_rows(1, start=i), cols)
+    tranche.flush(pd.DataFrame(_wide_chunk_rows(1, start=i)), cols)
   tranche.finalize_chunks()
 
   chunks = _read_all_chunks(tmp_path)
@@ -186,7 +186,7 @@ def test_wide_chunk_calibrates_chunk_size_from_bytes(tmp_path, monkeypatch):
   cols = ["input"] + [f"d{j}" for j in range(150)]
   n = 300
   for start in range(n):  # one row per flush -> exact chunk boundaries
-    tranche.flush(_wide_chunk_rows(1, start=start), cols)
+    tranche.flush(pd.DataFrame(_wide_chunk_rows(1, start=start)), cols)
   tranche.finalize_chunks()
 
   assert tranche._calibrated
@@ -228,7 +228,7 @@ def test_wide_chunk_row_groups_coalesced_to_target(tmp_path, monkeypatch):
   cols = ["input"] + [f"d{j}" for j in range(150)]
   n = 500
   for start in range(n):  # one row per flush -> must NOT yield 500 one-row row groups
-    tranche.flush(_wide_chunk_rows(1, start=start), cols)
+    tranche.flush(pd.DataFrame(_wide_chunk_rows(1, start=start)), cols)
   tranche.finalize_chunks()
 
   rg = tranche.write_batch_rows
@@ -255,7 +255,7 @@ def test_wide_loc_capture_matches_actual_layout(tmp_path, monkeypatch):
   cols = ["input"] + [f"d{j}" for j in range(150)]
   n = 500
   for start in range(n):
-    tranche.flush(_wide_chunk_rows(1, start=start), cols)
+    tranche.flush(pd.DataFrame(_wide_chunk_rows(1, start=start)), cols)
   tranche.finalize_chunks()
   tranche.loc_sink.close()
 
@@ -304,7 +304,7 @@ def test_wide_location_index_built_and_uploaded(tmp_path, monkeypatch):
   cols = ["input"] + [f"d{j}" for j in range(150)]
   n = 400
   for start in range(n):
-    tranche.flush(_wide_chunk_rows(1, start=start), cols)
+    tranche.flush(pd.DataFrame(_wide_chunk_rows(1, start=start)), cols)
   tranche.finalize_chunks()
   entries = build_location_index(tranche.loc_sink, store, "bucket", base)
   assert entries == n
@@ -350,7 +350,7 @@ def _build_wide_store_with_index(tmp_path, monkeypatch, n=400, ncols=150):
   tr.loc_sink = LocationSink(os.path.join(str(tmp_path), "loc.sqlite"))
   cols = ["input"] + [f"d{j}" for j in range(ncols)]
   for start in range(n):
-    tr.flush(_wide_chunk_rows(1, start=start), cols)
+    tr.flush(pd.DataFrame(_wide_chunk_rows(1, start=start)), cols)
   tr.finalize_chunks()
   build_location_index(tr.loc_sink, store, "bucket", base)
   return store, base
@@ -480,7 +480,7 @@ def test_push_and_inspect_see_every_key_when_index_is_partial(tmp_path, monkeypa
   s2.mkdir()
   tr = ChunkState(store, "bucket", base, str(s2), 999999, output_dimension=150)
   tr.loc_sink = LocationSink(str(s2 / "loc.sqlite"))
-  tr.flush(_wide_chunk_rows(50, start=200), ["input"] + [f"d{j}" for j in range(150)])
+  tr.flush(pd.DataFrame(_wide_chunk_rows(50, start=200)), ["input"] + [f"d{j}" for j in range(150)])
   tr.finalize_chunks()
   build_location_index(tr.loc_sink, store, "bucket", base, replace=True)  # a pre-K8 session-only index
   with open(os.path.join(str(tmp_path), "bucket", base, "catalog.json"), "w") as f:
@@ -807,7 +807,7 @@ def _sink_roundtrip(tmp_path, df, model_id="eosTEST", output_dimension=None):
   store = _SinkStore(str(tmp_path))
   w = _SinkWriter(store, "bucket", model_id, "v1", str(tmp_path / "tmp"), max_rows=1000, output_dimension=output_dimension)
   w.add_rows(df)
-  w.finalize(schema_cols=list(df.columns))
+  w.finalize()
   keys = sorted(k["Key"] for k in store.list_keys("bucket", f"{model_id}/v1/tranches/data/"))
   return pq.read_table(os.path.join(str(tmp_path), "bucket", keys[0]))
 
@@ -1185,7 +1185,7 @@ def test_writer_uses_small_chunks_for_wide_models(monkeypatch):
   assert writer.max_rows == MAX_ROWS_PER_FILE
 
 
-def test_writer_buffers_raw_rows_until_flush(monkeypatch):
+def test_writer_buffers_rows_until_flush(monkeypatch):
   flushed = {}
 
   class FakeStore:
@@ -1208,6 +1208,7 @@ def test_writer_buffers_raw_rows_until_flush(monkeypatch):
     def __init__(self, *args, **kwargs):
       self._added = 0
       self.index = {}
+      self.sbf = set()
 
     def seen(self, v):
       return False
@@ -1221,12 +1222,13 @@ def test_writer_buffers_raw_rows_until_flush(monkeypatch):
   class FakeChunkState:
     def __init__(self, *args, **kwargs):
       self.uploaded_rows = 0
+      self.max_rows = 2
 
     def _list_chunks(self):
       return []
 
-    def flush(self, rows, schema_cols):
-      flushed["rows"] = list(rows)
+    def flush(self, df, schema_cols):  # S3: DataFrames only, never row dicts
+      flushed["df"] = pd.concat(df) if isinstance(df, list) else df
       flushed["schema_cols"] = list(schema_cols)
 
     def finalize_chunks(self):
@@ -1239,11 +1241,10 @@ def test_writer_buffers_raw_rows_until_flush(monkeypatch):
   monkeypatch.setattr("isaura.manage.resolve_write_types", lambda model_id, cols: {})  # C7: no GitHub
 
   writer = IsauraWriter(input_csv="unused.csv", model_id="m", model_version="v1", bucket="bucket")
-  writer.max_rows = 2
   writer.write(df=pd.DataFrame([{"input": "a", "x": 1}, {"input": "b", "x": 2}]), show_progress=False)
 
-  assert writer.buffers == []
-  assert [row["input"] for row in flushed["rows"]] == ["a", "b"]
+  assert writer.core.buffers == []
+  assert list(flushed["df"]["input"]) == ["a", "b"]
   assert flushed["schema_cols"] == ["input", "x"]
 
 
@@ -1821,3 +1822,40 @@ def test_c9_scan_chunk_locations_raises_on_unreadable_chunk(tmp_path):
   sink.close()
   with pytest.raises(OSError, match="simulated"):
     scan_chunk_locations(_FailChunkStore(str(tmp_path / "s3")), "bucket", base, str(tmp_path))
+
+
+@pytest.mark.parametrize("ncols", [3, 150])  # narrow, wide
+def test_s3_flushing_pieces_writes_the_same_file_as_one_frame(tmp_path, ncols):
+  # S3: the writer hands its buffer over as pieces, consumed one row group at a time.
+  cols = ["input"] + [f"d{j}" for j in range(ncols)]
+  df = pd.DataFrame([[f"s{i}"] + [float(i + j) for j in range(ncols)] for i in range(23)], columns=cols)
+  outs = []
+  for name, data in [("one", df), ("pieces", [df.iloc[0:5], df.iloc[5:6], df.iloc[6:23]])]:
+    root = tmp_path / name
+    root.mkdir()
+    cs = ChunkState(LocalStore(str(root)), "bucket", "model/v1/tranches", str(root), 10, output_dimension=ncols)
+    cs.write_batch_rows = cs.pq_wt_kw["row_group_size"] = 4
+    cs._calibrated = True  # fixed sizes, so both runs cut the same way
+    cs.flush(data, cols)
+    cs.finalize_chunks()
+    outs.append((_all_row_group_sizes(root), pd.concat([pq.read_table(p).to_pandas() for p in _chunk_files(root)])))
+  assert outs[0][0] == outs[1][0]
+  pd.testing.assert_frame_equal(outs[0][1].reset_index(drop=True), outs[1][1].reset_index(drop=True))
+  assert list(outs[1][1]["input"]) == list(df["input"])
+
+
+def test_s2_access_file_written_in_pieces_matches_one_dump(tmp_path):
+  # Saved 50,000 records at a time; the file must match one json.dumps, newest tag winning.
+  import json
+  from isaura.base import merge_access_records
+  store, key = LocalStore(str(tmp_path / "s")), "m/v1/tranches/access.json"
+  work = tmp_path / "w"
+  work.mkdir()
+  merge_access_records(store, "b", "m/v1/tranches", str(work), [])
+  assert open(store._path("b", key)).read() == "[]"
+  old = [{"input": f"s{i}", "access": "public"} for i in range(120_001)]
+  merge_access_records(store, "b", "m/v1/tranches", str(work), old)
+  new = [{"input": "s7", "access": "private"}, {"input": "z", "access": "private"}]
+  merge_access_records(store, "b", "m/v1/tranches", str(work), new)
+  expected = [r for r in old if r["input"] != "s7"] + new
+  assert open(store._path("b", key)).read() == json.dumps(expected)

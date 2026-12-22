@@ -13,9 +13,9 @@ from rich.progress import (
   TimeRemainingColumn,
 )
 from isaura.errors import IsauraError
-from isaura.base import cloud_credentials, _BaseTransfer, BloomIndex, ChunkState, LocationSink, PendingKeys, molecule_keys, bucket_access, download_if_exists, build_location_index, drop_repeated_keys, scan_chunk_locations, read_complete_keys, MinioStore, DuckDBMinio, _S3RangeFile, upload_catalog_json, read_catalog, resolve_output_dimension, stored_columns, stored_schema
+from isaura.base import cloud_credentials, _BaseTransfer, BloomIndex, ChunkState, WriteCore, bucket_access, build_location_index, drop_repeated_keys, scan_chunk_locations, read_complete_keys, MinioStore, DuckDBMinio, _S3RangeFile, upload_catalog_json, read_catalog, resolve_output_dimension, stored_columns, stored_schema
 from isaura.const import (
-  ACCESS_FILE, BLOOM_FILENAME, CATALOG_FILE, INDEX_FILE, STREAM_PARQUET_THRESHOLD,
+  BLOOM_FILENAME, CATALOG_FILE, INDEX_FILE, STREAM_PARQUET_THRESHOLD,
   DEFAULT_BUCKET_NAME as PUB, DEFAULT_PRIVATE_BUCKET_NAME as PRI, INPUT_C, MINIO_ENDPOINT_CLOUD,
   MIN_NNS_RESULT_SIZE, PUSH_WORKERS, WRITE_INPUT_CHUNK_ROWS,
 )
@@ -30,7 +30,7 @@ from isaura.parquet import (
 from isaura.query import query_batched
 from isaura.stream import stream_parquet_filtered, stream_parquet_filtered_ordered
 from isaura.nns import get_apprx, group_inputs, require_nns
-from isaura.metadata import fetch_schema_from_github, write_access_file
+from isaura.metadata import fetch_schema_from_github
 from isaura.progress import ReadProgress, StreamingCsvSink
 from isaura.const import (
   INDEX_SQLITE_FILE,
@@ -101,10 +101,8 @@ class IsauraChecker(AbstractContextManager):
 class IsauraWriter:
   """Reads a CSV of model outputs and stores them as chunked Parquet files on MinIO.
 
-  Deduplicates against the existing Bloom filter before writing, so re-running
-  on a dataset that is already partially stored will only add the new rows.
-  Writes are buffered in memory and flushed to MinIO in chunks of max_rows.
-  On completion, uploads updated access metadata and catalog.json.
+  Skips molecules already stored, so re-running on a partly stored dataset adds only the new
+  rows. Column types follow the model's run_columns contract. The work is done by WriteCore (S2).
 
   Args:
       input_csv: Path to the CSV file containing model outputs.
@@ -151,7 +149,6 @@ class IsauraWriter:
     )
     self.max_rows = int(chunk_row_limit(self.output_dimension))
     self.access = self._read_bucket_access()
-    self.metadata_path = os.path.join(self.tmpdir, ACCESS_FILE)
     # W4: wide models track molecules via index.sqlite + bloom, not the JSON index — skip
     # loading/writing it (saves ~300 MB RAM on wide writes). Narrow keeps the JSON index.
     self.bi = BloomIndex(
@@ -170,66 +167,20 @@ class IsauraWriter:
       self.max_rows,
       output_dimension=self.output_dimension,
     )
-    # W4: capture real (chunk, row_group) locations during wide writes (step 2 builds
-    # index.sqlite from this). Wide-only; narrow path untouched.
-    if getattr(self.chunk_state, "wide", False):
-      self.chunk_state.loc_sink = LocationSink(os.path.join(self.tmpdir, "loc_index.sqlite"))
-    self.pending = PendingKeys(self.bi, self.chunk_state)
-    self.buffers = []
-    self.buf_rows = 0
-    self.schema_cols = None
-    self._types_resolved = False
+    # New data meets the run_columns contract (strict types); copies use lossless ones (S2).
+    self.core = WriteCore(
+      self.store, self.bucket, self.base_prefix, self.tmpdir, self.bi, self.chunk_state, self.output_dimension,
+      lambda df: resolve_write_types(self.model_id, list(df.columns)),
+    )
     logger.debug(
       f"writer init: bucket={self.bucket} base={self.base_prefix} csv={self.input_csv} output_dim={self.output_dimension} chunk_limit={self.max_rows}"
     )
-
-  def _apply_column_types(self):
-    """Resolve declared run_columns types for the schema and enforce the contract (once).
-
-    Raises RuntimeError on a column-contract mismatch (unless ISAURA_SKIP_COLUMN_CHECK) and when
-    run_columns.csv is unavailable or declares an unknown type (unless ISAURA_ALLOW_INFERRED_TYPES).
-    """
-    if self.schema_cols and not self._types_resolved:
-      self._types_resolved = True
-      self.chunk_state.column_types = resolve_write_types(self.model_id, self.schema_cols)
 
   def _read_bucket_access(self):
     """Resolve access level: hardcoded for canonical buckets, read from access.json for custom ones.
 
     P3: only a truly absent access.json means public; unreadable or unknown values raise."""
     return bucket_access(self.store, self.bucket, self.tmpdir)
-
-  def _load_metadata(self):
-    """Download and parse the existing access metadata file, or return None if absent (P6: other errors raise)."""
-    local = os.path.join(self.tmpdir, f"{uuid.uuid4().hex}.json")
-    try:
-      if not download_if_exists(self.store, self.bucket, self.access_json_key, local):
-        return None
-      with open(local, "r", encoding="utf-8") as f:
-        return json.load(f)
-    finally:
-      try:
-        os.remove(local)
-      except Exception:
-        pass
-
-  def _upload_metadata(self, inputs):
-    """Merge newly written inputs into the access metadata file and upload to MinIO (raises on failure)."""
-    if not self.metadata_path or not self.bucket:
-      return
-    existed = self._load_metadata()
-    write_access_file(existed, inputs, self.access, self.metadata_path)
-    self.store.upload_file(self.metadata_path, self.bucket, f"{self.base_prefix}/{ACCESS_FILE}")
-    logger.debug(f"{ACCESS_FILE} -> minio://{self.bucket}/{self.base_prefix}/{ACCESS_FILE}")
-
-  def _flush_if_needed(self):
-    """Flush the in-memory buffer to MinIO if it has reached max_rows."""
-    if self.buf_rows < self.max_rows or not self.buffers:
-      return
-    self.chunk_state.flush(self.buffers, self.schema_cols)
-    self.buffers = []
-    self.buf_rows = 0
-    self.pending.checkpoint()  # P9: the filter is uploaded only after the rows it covers
 
   def write(self, df=None, show_progress: bool = True):
     """Write model outputs to MinIO, skipping rows already in the store.
@@ -278,61 +229,20 @@ class IsauraWriter:
           f"Writing [bold]{self.model_id}[/bold] → [bold]{self.bucket}[/bold]",
           total=total_rows,
         )
+      src = "the DataFrame" if df is not None else self.input_csv
       for chunk in chunk_iter:
         if chunk is None or chunk.empty:
           continue
-        col, inputs = molecule_keys(chunk)
-        if col is None:  # C2: fail instead of reporting every row as a duplicate
-          src = "the DataFrame" if df is not None else self.input_csv
-          raise ValueError(
-            f"{src} has no 'input' or 'smiles' column (found: {', '.join(map(str, chunk.columns))})"
-          )
-        if self.schema_cols is None:
-          self.schema_cols = list(chunk.columns)
-          logger.debug(f"writer schema: {self.schema_cols[:10]}")
-          self._apply_column_types()
-        non_blank = inputs != ""
-        blanks += int((~non_blank).sum())
-        pending = self.pending
-        if hasattr(self.bi, "sbf"):
-          sbf = self.bi.sbf
-          not_seen = non_blank & ~inputs.map(lambda v: v in sbf or v in pending)
-        else:
-          not_seen = non_blank & ~inputs.map(lambda v: self.bi.seen(v) or v in pending)
-        # Bloom check runs before registration, so inputs repeated within one batch all read
-        # as new; keep only the first (avoids dup rows + wide UNIQUE(key) index crash).
-        not_seen &= ~inputs.duplicated(keep="first")
-        new_df = chunk.loc[not_seen]
-        new_df = new_df.assign(**{col: inputs.loc[not_seen]})  # C1: store the stripped molecule
-        added = len(new_df)
+        added, n_blank = self.core.add(chunk, source=src)
+        new.extend(added)
+        blanks += n_blank
         rows_in += len(chunk)
-        if added:
-          added_inputs = inputs.loc[not_seen].tolist()
-          new.extend(added_inputs)
-          self.buffers.extend(new_df.to_dict("records"))
-          self.buf_rows += added
-          self.pending.add(added_inputs)
-          self._flush_if_needed()
         if progress is not None and task_id is not None:
           progress.advance(task_id, len(chunk))
     finally:
       if progress is not None:
         progress.__exit__(None, None, None)
-    if self.buffers:
-      self.chunk_state.flush(self.buffers, self.schema_cols)
-      self.buffers = []
-      self.buf_rows = 0
-    # Upload the trailing partial wide chunk held open across flushes (no-op for narrow).
-    self.chunk_state.finalize_chunks()
-    # W4 step 2: build + upload index.sqlite from the captured locations (wide-only).
-    build_location_index(getattr(self.chunk_state, "loc_sink", None), self.store, self.bucket, self.base_prefix)
-    self.pending.commit(everything=True)  # every row is uploaded by now
-    self.bi.persist()
-    if new:
-      self._upload_metadata(new)
-    entries = len(self.bi.index) if self.bi.index is not None else len(self.bi.sbf)
-    chunks = len(self.chunk_state._list_chunks())
-    upload_catalog_json(self.store, self.bucket, self.base_prefix, entries, chunks, self.tmpdir, self.output_dimension)
+    entries = self.core.finalize([{"input": i, "access": self.access} for i in new])
     actual_new = entries - old_entries
     actual_dupes = rows_in - blanks - actual_new
     dupes_str = f", [dim]{actual_dupes} duplicates skipped[/dim]" if actual_dupes else ""
@@ -341,9 +251,7 @@ class IsauraWriter:
 
   def close(self):
     """Close the location sink and release temporary directories created during construction."""
-    loc_sink = getattr(self.chunk_state, "loc_sink", None)
-    if loc_sink is not None:
-      loc_sink.close()
+    self.core.close()
     release_temp_dirs(self)
 
   def __enter__(self):

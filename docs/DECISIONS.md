@@ -313,11 +313,11 @@ DuckDB / stream / wide. `read()` becomes `concat(read_batched())`; one source it
 bounded external reorder replaces the unbounded in-memory one (`stream_parquet_filtered_ordered`
 keeps every row as a dict). Fixes C3 in one place.
 
-**S2. One writer core.** *Decided: go, with S3.* `IsauraWriter.write` and `_SinkWriter` duplicate the dedupe, register, flush
+**S2. One writer core.** *Done* (with S3). `WriteCore` in base.py does dedupe, register, flush and finalize for both `IsauraWriter` (strict types) and the copy/pull sink (lossless types). `access.json` is merged one way everywhere: one record per molecule, newest tag wins, saved with the fast JSON encoder in 50,000-record pieces. Benchmark (one run each, same entries and chunks), old → new: narrow full write 131.8 s / 1,242 MB → 81.0 s / 1,396 MB; narrow 20 small writes 192.9 s / 944 MB → 198.6 s / 1,295 MB (measured before the piece-wise save, which removes ~100 MB+ of that); wide full write 1,301.8 s / 5,769 MB → 439.7 s / 4,101 MB; wide 20 small writes 206.9 s / 1,420 MB → 209.0 s / 1,501 MB. Was: `IsauraWriter.write` and `_SinkWriter` duplicate the dedupe, register, flush
 and finalize logic and have drifted (merge vs overwrite of `access.json`, raise vs swallow). Share
 one core with a type-policy parameter (strict for writes, lossless for copies).
 
-**S3. One chunk path.** *Decided: go, with S2.* `ChunkState` has row-dict and DataFrame twins of every method
+**S3. One chunk path.** *Done* (with S2). `ChunkState.flush` takes a DataFrame or a list of them and writes each piece straight to the file (no merged copy, no forced `gc.collect()`); same row groups as one frame (`test_s3_*`). Was: `ChunkState` has row-dict and DataFrame twins of every method
 (`flush`/`flush_df`, `_write_chunk`/`_write_chunk_df`, …). Keep the DataFrame/Arrow path only; the
 writer stops buffering up to 2 M Python dicts.
 

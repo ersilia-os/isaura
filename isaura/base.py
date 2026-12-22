@@ -937,12 +937,6 @@ class ChunkState:
     arrays = [self._build_array(df[col].tolist(), col) for col in schema_cols]
     return pa.Table.from_arrays(arrays, names=schema_cols)
 
-  def _rows_to_table(self, rows, schema_cols):
-    """Convert a list of row dicts to a PyArrow Table with schema_cols columns."""
-    cols = {col: [row.get(col) if isinstance(row, dict) else None for row in rows] for col in schema_cols}
-    arrays = [self._build_array(cols[col], col) for col in schema_cols]
-    return pa.Table.from_arrays(arrays, names=schema_cols)
-
   def _ensure_cols(self, df, schema_cols):
     """Add any missing schema columns as None and return df restricted to schema_cols."""
     for col in schema_cols:
@@ -950,17 +944,35 @@ class ChunkState:
         df[col] = None
     return df[schema_cols]
 
-  def _iter_tables(self, rows, schema_cols):
-    """Yield PyArrow Tables from a row list in write_batch_rows-sized slices."""
-    for start in range(0, len(rows), self.write_batch_rows):
-      yield self._rows_to_table(rows[start : start + self.write_batch_rows], schema_cols)
+  def _iter_tables(self, parts, schema_cols):
+    """Yield Arrow tables of write_batch_rows rows from a list of DataFrames, removing each one
+    from the list once used, so a flush never holds a second full copy of the buffer (S3)."""
+    rg, pending, n = self.write_batch_rows, [], 0
+    while parts:
+      p = parts.pop(0)
+      while len(p):
+        head, p = p.iloc[: rg - n], p.iloc[rg - n :]
+        pending.append(head)
+        n += len(head)
+        if n == rg:
+          yield self._frame_to_table(pd.concat(pending) if len(pending) > 1 else pending[0], schema_cols)
+          pending, n = [], 0
+    if pending:
+      yield self._frame_to_table(pd.concat(pending) if len(pending) > 1 else pending[0], schema_cols)
 
-  def _iter_tables_df(self, df, schema_cols):
-    """Yield PyArrow Tables from a DataFrame in write_batch_rows-sized slices."""
-    df = self._ensure_cols(df, schema_cols)
-    for start in range(0, len(df), self.write_batch_rows):
-      frame = df.iloc[start : start + self.write_batch_rows]
-      yield self._frame_to_table(frame, schema_cols)
+  @staticmethod
+  def _take(parts, n):
+    """Remove the first n rows from parts (a list of DataFrames) and return them as a list."""
+    out = []
+    while n > 0 and parts:
+      if len(parts[0]) <= n:
+        n -= len(parts[0])
+        out.append(parts.pop(0))
+      else:
+        out.append(parts[0].iloc[:n])
+        parts[0] = parts[0].iloc[n:]
+        n = 0
+    return out
 
   def ensure(self):
     """Initialise chunk state by inspecting existing chunks on MinIO.
@@ -977,8 +989,8 @@ class ChunkState:
     """This model's chunk keys, oldest first."""
     return [k for k, _ in list_chunks(self.store, self.bucket, self.base)]
 
-  def _write_chunk(self, rows, schema_cols, idx):
-    """Write a list of row dicts to a new chunk_{idx}.parquet and upload it to MinIO.
+  def _write_chunk(self, parts, schema_cols, idx):
+    """Write a list of DataFrames (consumed) to a new chunk_{idx}.parquet and upload it to MinIO.
 
     Returns:
         The MinIO object key of the written chunk.
@@ -988,8 +1000,9 @@ class ChunkState:
     ctor_kw, wt_kw = self.pq_ctor_kw, self.pq_wt_kw
     tmp = local + ".tmp"
     writer = None
+    rows = sum(len(p) for p in parts)
     try:
-      for table in self._iter_tables(rows, schema_cols):
+      for table in self._iter_tables(parts, schema_cols):
         if writer is None:
           writer = pq.ParquetWriter(tmp, table.schema, **ctor_kw)
         writer.write_table(table, **wt_kw)
@@ -998,35 +1011,7 @@ class ChunkState:
         writer.close()
     os.replace(tmp, local)
     self.store.upload_file(local, self.bucket, os_key)
-    self.uploaded_rows += len(rows)
-    try:
-      os.remove(local)
-    except:
-      pass
-    return os_key
-
-  def _write_chunk_df(self, df, schema_cols, idx):
-    """Write a DataFrame to a new chunk_{idx}.parquet and upload it to MinIO.
-
-    Returns:
-        The MinIO object key of the written chunk.
-    """
-    os_key = f"{hive_prefix(self.base)}/chunk_{idx}.parquet"
-    local = os.path.join(self.tmpdir, f"chunk_{uuid.uuid4().hex}.parquet")
-    ctor_kw, wt_kw = self.pq_ctor_kw, self.pq_wt_kw
-    tmp = local + ".tmp"
-    writer = None
-    try:
-      for table in self._iter_tables_df(df, schema_cols):
-        if writer is None:
-          writer = pq.ParquetWriter(tmp, table.schema, **ctor_kw)
-        writer.write_table(table, **wt_kw)
-    finally:
-      if writer is not None:
-        writer.close()
-    os.replace(tmp, local)
-    self.store.upload_file(local, self.bucket, os_key)
-    self.uploaded_rows += len(df)
+    self.uploaded_rows += rows
     try:
       os.remove(local)
     except:
@@ -1167,7 +1152,7 @@ class ChunkState:
   def finalize_chunks(self):
     """Flush the trailing partial row group and open chunk. Call once after all flushes.
 
-    No-op for narrow models (which upload every chunk inside flush/flush_df).
+    No-op for narrow models (which upload every chunk inside flush).
     """
     if not self.wide:
       return
@@ -1176,73 +1161,141 @@ class ChunkState:
     if self._open_writer is not None and self._open_rows > 0:
       self._close_and_upload_open()
 
-  def flush(self, rows, schema_cols):
-    """Write a list of row dicts to MinIO as one or more Parquet chunk files.
+  def flush(self, df, schema_cols):
+    """Write a DataFrame, or a list of DataFrames (consumed as written), to MinIO as Parquet chunk
+    files. S3: the only write path.
 
     Narrow models: new chunks of at most max_rows each, never appended to (K4).
     Wide models: rows go to the open writer, which cuts chunks by size.
 
     Args:
-        rows: List of row dicts to write.
+        df: DataFrame or list of DataFrames to write.
         schema_cols: Ordered column names for the Parquet schema.
     """
+    parts = df if isinstance(df, list) else [df]
+    parts[:] = [p for p in parts if p is not None and len(p)]  # in place: the caller's list empties too
     if self.wide:
       self._ensure_once()
-      if rows:
-        self._flush_accum(self._iter_tables(rows, schema_cols))
+      if parts:
+        self._flush_accum(self._iter_tables(parts, schema_cols))
       return
-    if not rows:
-      return self.ensure()
     self.ensure()
     st = self.state["data"]
-    remaining = len(rows)
-    start = 0
+    remaining = sum(len(p) for p in parts)
     logger.debug(f"flush: chunk rows={remaining} cols={len(schema_cols or [])} limit={self.max_rows}")
     while remaining > 0:
       take = min(self.max_rows, remaining)
-      os_key = self._write_chunk(rows[start : start + take], schema_cols, st["next"])
+      os_key = self._write_chunk(self._take(parts, take), schema_cols, st["next"])
       st["next"] = new_chunk_idx(st["next"])
       logger.debug(f"flush: wrote chunk key={os_key} rows={take}")
       remaining -= take
-      start += take
 
-  def flush_df(self, df, schema_cols):
-    """Write a DataFrame to MinIO as one or more Parquet chunk files.
 
-    Same as flush but accepts a DataFrame instead of a list of row dicts.
+def merge_access_records(store, bucket, base, tmpdir, records):
+  """Add access tags ({"input", "access"}) to a model's access.json; a molecule's newest tag wins (S2)."""
+  key = f"{base}/{ACCESS_FILE}"
+  local = os.path.join(tmpdir, ACCESS_FILE)
+  new = {r["input"]: r for r in records}
+  old = []
+  if download_if_exists(store, bucket, key, local):
+    with open(local, encoding="utf-8") as f:
+      old = json.load(f)
+  merged = [r for r in old if r.get("input") and r["input"] not in new] + list(new.values())
+  with open(local, "w", encoding="utf-8") as f:  # fast C encoder (dumps), in pieces so the text is never whole in memory
+    f.write("[")
+    for i in range(0, len(merged), 50_000):
+      f.write((", " if i else "") + json.dumps(merged[i : i + 50_000])[1:-1])
+    f.write("]")
+  store.upload_file(local, bucket, key)
 
-    Args:
-        df: DataFrame to write.
-        schema_cols: Ordered column names for the Parquet schema.
+
+class WriteCore:
+  """S2: what every writer does (isaura write, copy, persist, pull): skip molecules already stored,
+  buffer the new rows as DataFrames, write chunks, then the Bloom filter, indexes, access tags and
+  catalog.json. The caller builds the Bloom filter and chunk state, and picks the column types:
+  strict for new data, lossless for copies.
+
+  Args:
+      store, bucket, base: where the model lives.
+      tmpdir: local working folder.
+      bi, chunk_state: the model's BloomIndex and ChunkState.
+      output_dimension: recorded in catalog.json.
+      column_types: callable(first DataFrame) -> {column: Arrow type}, called once.
+  """
+
+  def __init__(self, store, bucket, base, tmpdir, bi, chunk_state, output_dimension, column_types):
+    self.store, self.bucket, self.base, self.tmpdir = store, bucket, base, tmpdir
+    self.bi, self.chunk_state = bi, chunk_state
+    self.output_dimension = output_dimension
+    self.column_types = column_types
+    # W4: wide writes capture (chunk, row group) locations for index.sqlite.
+    if getattr(chunk_state, "wide", False):
+      chunk_state.loc_sink = LocationSink(os.path.join(tmpdir, "loc_index.sqlite"))
+    self.pending = PendingKeys(bi, chunk_state)
+    self.buffers = []
+    self.buf_rows = 0
+    self.schema_cols = None
+
+  def add(self, df, source="the input"):
+    """Buffer the rows of df whose molecule is not stored yet; flush when a chunk is full.
+
+    Returns (added molecules, number of blank inputs). Errors propagate (C10).
     """
-    if self.wide:
-      self._ensure_once()
-      if df is not None and not df.empty:
-        self._flush_accum(self._iter_tables_df(df, schema_cols))
+    col, inputs = molecule_keys(df)
+    if col is None:  # C2: fail instead of reporting every row as a duplicate
+      raise ValueError(f"{source} has no 'input' or 'smiles' column (found: {', '.join(map(str, df.columns))})")
+    if self.schema_cols is None:
+      self.schema_cols = list(df.columns)
+      self.chunk_state.column_types = self.column_types(df)
+    non_blank = inputs != ""
+    sbf, pending = self.bi.sbf, self.pending
+    not_seen = non_blank & ~inputs.map(lambda v: v in sbf or v in pending)
+    # Inputs repeated within one batch all read as new; keep the first (no dup rows, wide UNIQUE(key)).
+    not_seen &= ~inputs.duplicated(keep="first")
+    added = inputs.loc[not_seen].tolist()
+    if added:
+      self.buffers.append(df.loc[not_seen].assign(**{col: inputs.loc[not_seen]}))  # C1: stripped molecule
+      self.buf_rows += len(added)
+      self.pending.add(added)
+      if self.buf_rows >= self.chunk_state.max_rows:
+        self._flush(checkpoint=True)
+    return added, int((~non_blank).sum())
+
+  def _flush(self, checkpoint):
+    if not self.buffers:
       return
-    if df is None or df.empty:
-      return self.ensure()
-    self.ensure()
-    st = self.state["data"]
-    remaining = len(df)
-    start = 0
-    logger.debug(f"flush_df: chunk rows={remaining} cols={len(schema_cols or [])} limit={self.max_rows}")
-    while remaining > 0:
-      take = min(self.max_rows, remaining)
-      os_key = self._write_chunk_df(df.iloc[start : start + take], schema_cols, st["next"])
-      st["next"] = new_chunk_idx(st["next"])
-      logger.debug(f"flush_df: wrote chunk key={os_key} rows={take}")
-      remaining -= take
-      start += take
+    parts, self.buffers, self.buf_rows = self.buffers, [], 0
+    self.chunk_state.flush(parts, self.schema_cols)  # S3: written piece by piece, no full copy, no gc pass
+    if checkpoint:
+      self.pending.checkpoint()  # P9: the filter is uploaded only after the rows it covers
+
+  def finalize(self, access_records=None):
+    """Store the remaining rows, then the Bloom filter, indexes, access tags and catalog.json.
+
+    Returns the model's molecule count after this write. The writer stays usable for another write
+    (IsauraWriter allows repeated write calls); close() releases the location index.
+    """
+    self._flush(checkpoint=False)
+    self.chunk_state.finalize_chunks()  # the open wide chunk (no-op for narrow)
+    build_location_index(getattr(self.chunk_state, "loc_sink", None), self.store, self.bucket, self.base)
+    self.pending.commit(everything=True)  # every row is uploaded by now
+    self.bi.persist()
+    if access_records:
+      merge_access_records(self.store, self.bucket, self.base, self.tmpdir, access_records)
+    entries = len(self.bi.index) if self.bi.index is not None else len(self.bi.sbf)
+    chunks = len(self.chunk_state._list_chunks())
+    upload_catalog_json(self.store, self.bucket, self.base, entries, chunks, self.tmpdir, self.output_dimension)
+    return entries
+
+  def close(self):
+    """Close the wide location index (a local SQLite file)."""
+    loc_sink = getattr(self.chunk_state, "loc_sink", None)
+    if loc_sink is not None:
+      loc_sink.close()
 
 
 class _SinkWriter:
-  """High-level writer that deduplicates and buffers rows before writing to MinIO.
-
-  Combines a BloomIndex (to skip already-stored molecules) with a ChunkState
-  (to manage chunked Parquet writes). Incoming DataFrames are checked against
-  the Bloom filter, new rows are buffered in memory, and the buffer is flushed
-  to MinIO once it reaches max_rows.
+  """Writer for copy, persist and pull: re-writes stored rows keeping their column types (C8).
 
   Args:
       store: MinioStore used for uploads and downloads.
@@ -1250,7 +1303,7 @@ class _SinkWriter:
       model_id: Ersilia model identifier (e.g. "eos1234").
       model_version: Model version string.
       tmpdir: Local directory for temporary files.
-      max_rows: Buffer size before an automatic flush. Defaults to MAX_ROWS.
+      max_rows: Rows per narrow chunk. Defaults to MAX_ROWS.
       output_dimension: Number of output columns, used to tune Parquet settings.
       source_schema: Arrow schema of the stored rows being copied (keeps their column types).
   """
@@ -1261,138 +1314,36 @@ class _SinkWriter:
     self.store = store
     self.bucket = bucket
     self.model_id = model_id
-    self.model_version = model_version
     self.base = get_base(model_id, model_version)
     # Own subfolder: persist runs a public and a private writer side by side, and shared local
     # files (index database, bloom, index.json) would mix their molecules.
     self.tmpdir = os.path.join(tmpdir, f"sink_{uuid.uuid4().hex}")
     os.makedirs(self.tmpdir)
-    self.max_rows = int(max_rows or MAX_ROWS)
-    self.output_dimension = output_dimension
-    self.source_schema = source_schema  # C8: stored types of the rows being copied
     self.store.ensure_bucket(self.bucket)
-    # W4: wide models track molecules via index.sqlite + bloom, not the JSON index — skip
-    # loading/writing it (saves ~300 MB RAM on wide writes/pulls). Narrow keeps the JSON index.
+    # W4: wide models track molecules via index.sqlite + bloom, not the JSON index.
     self.bi = BloomIndex(self.store, self.bucket, self.base, self.tmpdir, load_index=not is_wide(output_dimension))
     self.chunk_state = ChunkState(
-      self.store, self.bucket, self.base, self.tmpdir, self.max_rows, output_dimension=output_dimension
+      self.store, self.bucket, self.base, self.tmpdir, int(max_rows or MAX_ROWS), output_dimension=output_dimension
     )
-    # W4: capture real (chunk, row_group) locations during wide writes (step 2 builds
-    # index.sqlite from this). Wide-only; narrow path untouched.
-    if self.chunk_state.wide:
-      self.chunk_state.loc_sink = LocationSink(os.path.join(self.tmpdir, "loc_index.sqlite"))
-    self.pending = PendingKeys(self.bi, self.chunk_state)
-    self.buffers = []
-    self.buf_rows = 0
-    self.schema_cols = None
+    # Copies keep the source types exactly and heal only numeric-as-text losslessly; the
+    # run_columns contract is for new ingestions only.
+    self.core = WriteCore(
+      self.store, self.bucket, self.base, self.tmpdir, self.bi, self.chunk_state, output_dimension,
+      lambda df: resolve_copy_types(model_id, df, source_schema),
+    )
     self.last_added_inputs = []
 
   def add_rows(self, df):
-    """Filter out duplicates and blank inputs, buffer new rows, and auto-flush if full.
+    """Buffer df's molecules that are not stored yet; return how many (errors propagate, C10)."""
+    self.last_added_inputs = [] if df is None or df.empty else self.core.add(df)[0]
+    return len(self.last_added_inputs)
 
-    Args:
-        df: DataFrame with an "input" or "smiles" column identifying each molecule.
-
-    Returns:
-        Number of new rows added (after deduplication). Errors propagate (C10): a failed cast or
-        upload must abort the command, not read as "0 rows added".
-    """
-    if df is None or df.empty:
-      logger.debug("[sink] empty batch")
-      self.last_added_inputs = []
-      return 0
-    n_in = len(df)
-    if self.schema_cols is None:
-      self.schema_cols = list(df.columns)
-      # pull/copy re-write already-stored rows: keep source types exactly, heal only
-      # numeric-as-text losslessly; the run_columns contract is for new ingestions only.
-      self.chunk_state.column_types = resolve_copy_types(self.model_id, df, self.source_schema)
-    col, inputs = molecule_keys(df)
-    non_blank = inputs != ""
-    sbf, pending = self.bi.sbf, self.pending
-    not_seen = non_blank & ~inputs.map(lambda v: v in sbf or v in pending)
-    # Bloom check runs before registration, so inputs repeated within one batch all read
-    # as new; keep only the first (avoids dup rows + wide UNIQUE(key) index crash).
-    not_seen &= ~inputs.duplicated(keep="first")
-    skipped_blank = int((~non_blank).sum())
-    skipped_seen = int(non_blank.sum() - not_seen.sum())
-    new_df = df.loc[not_seen]
-    if col:  # C1: store the stripped molecule, the same value the Bloom filter holds
-      new_df = new_df.assign(**{col: inputs.loc[not_seen]})
-    added = len(new_df)
-    self.last_added_inputs = []
-    if added == 0:
-      logger.debug(f"[sink] in={n_in} added=0 seen={skipped_seen} blank={skipped_blank}")
-      return 0
-    self.last_added_inputs = inputs.loc[not_seen].tolist()
-    self.pending.add(self.last_added_inputs)
-    self.buffers.append(new_df)
-    self.buf_rows += added
-    logger.debug(
-      f"[sink] in={n_in} added={added} seen={skipped_seen} blank={skipped_blank} buf={self.buf_rows}/{self.max_rows}"
-    )
-    if self.buf_rows >= self.max_rows:
-      self._flush()
-    return added
-
-  def _flush(self):
-    """Concatenate buffered DataFrames and write them to MinIO via ChunkState."""
-    parts = self.buffers
-    if not parts:
-      return
-    merged = pd.concat(parts, ignore_index=True)
-    logger.debug(f"[sink] flushing {len(merged)} rows")
-    self.chunk_state.flush_df(merged, self.schema_cols)
-    self.buffers = []
-    self.buf_rows = 0
-    del merged
-    gc.collect()
-    self.pending.checkpoint()  # P9: the filter is uploaded only after the rows it covers
-
-  def finalize(self, access_records=None, schema_cols=None):
-    """Flush any remaining buffered rows, persist the Bloom filter and index, and upload catalog.json.
-
-    Should be called once after all add_rows() calls are complete.
-
-    Args:
-        access_records: Optional access tags ({"input", "access"}) of the molecules routed to this
-            bucket; merged into the bucket's per-model access.json.
-        schema_cols: Column schema to use if none was inferred during add_rows().
-    """
-    schema_cols = schema_cols or self.schema_cols
-    if self.buffers:
-      merged = pd.concat(self.buffers, ignore_index=True)
-      self.chunk_state.flush_df(merged, schema_cols)
-      self.buffers = []
-      self.buf_rows = 0
-      del merged
-    # Upload the trailing partial wide chunk held open across flushes (no-op for narrow).
-    self.chunk_state.finalize_chunks()
-    # W4 step 2: build + upload index.sqlite from the captured locations (wide-only).
-    build_location_index(self.chunk_state.loc_sink, self.store, self.bucket, self.base)
-    if self.chunk_state.loc_sink is not None:
-      self.chunk_state.loc_sink.close()
-    gc.collect()
-    self.pending.commit(everything=True)  # every row is uploaded by now
-    self.bi.persist()
-    if access_records:
-      self._merge_access_records(access_records)
-    entries = len(self.bi.index) if self.bi.index is not None else len(self.bi.sbf)
-    chunks = len(self.chunk_state._list_chunks())
-    upload_catalog_json(self.store, self.bucket, self.base, entries, chunks, self.tmpdir, self.output_dimension)
-
-  def _merge_access_records(self, records):
-    """Add these access tags to the bucket's per-model access.json; a molecule's new tag wins."""
-    key = f"{self.base}/{ACCESS_FILE}"
-    local = os.path.join(self.tmpdir, ACCESS_FILE)
-    merged = {}
-    if download_if_exists(self.store, self.bucket, key, local):
-      with open(local, encoding="utf-8") as f:
-        merged = {r["input"]: r for r in json.load(f) if r.get("input")}
-    merged.update((r["input"], r) for r in records)
-    with open(local, "w", encoding="utf-8") as f:
-      json.dump(list(merged.values()), f)
-    self.store.upload_file(local, self.bucket, key)
+  def finalize(self, access_records=None):
+    """Store the rest and finish the model (see WriteCore.finalize); a sink is used once."""
+    try:
+      self.core.finalize(access_records)
+    finally:
+      self.core.close()
 
 
 def bucket_access(store, bucket, tmpdir):
@@ -1628,7 +1579,7 @@ class _BaseTransfer:
     # C11: tag pulled molecules with the local bucket's access so they can be persisted later.
     records = [{"input": i, "access": access} for i in added_inputs]
     with console.status("Storing to local MinIO...", spinner="dots"):
-      wt.finalize(access_records=records, schema_cols=schema_cols)
+      wt.finalize(access_records=records)
     if apprx_inputs:
       try:
         post_apprx(pd.DataFrame({"input": apprx_inputs}), self.collection)
@@ -1703,13 +1654,10 @@ class _BaseTransfer:
       else None
     )
     tp, tu, n_batches = (0, 0, 0)
-    schema_cols = None
     for df in self.select_rows_batched(all_wanted):
       if df is None or df.empty:
         continue
       n_batches += 1
-      if schema_cols is None:
-        schema_cols = list(df.columns)
       inputs = df["input"].astype(str).str.strip()
       routes = inputs.map(route.get)
       priv_mask = routes == "priv"
@@ -1729,9 +1677,9 @@ class _BaseTransfer:
     for inp, r in route.items():
       tags[r].append({"input": inp, "access": "private" if r == "priv" else "public"})
     if w_priv:
-      w_priv.finalize(access_records=tags["priv"], schema_cols=schema_cols)
+      w_priv.finalize(access_records=tags["priv"])
     if w_pub:
-      w_pub.finalize(access_records=tags["pub"], schema_cols=schema_cols)
+      w_pub.finalize(access_records=tags["pub"])
     total = tp + tu
     if total > 0 and nns_enabled():
       try:

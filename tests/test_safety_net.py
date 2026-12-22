@@ -941,7 +941,7 @@ def test_k8_write_completes_a_legacy_index(project, monkeypatch, legacy):
   store.client.delete_object(Bucket=b, Key=f"{get_base(WIDE, v)}/index.sqlite")
   if legacy == "partial-index":  # a pre-K8 writer uploads only its own session's keys
     with monkeypatch.context() as m:
-      m.setattr(isaura.manage, "build_location_index",
+      m.setattr(isaura.base, "build_location_index",  # WriteCore calls it from isaura.base (S2)
                 functools.partial(isaura.base.build_location_index, replace=True))
       write(WIDE, v, b, wide_rows(range(10, 20)))
     assert set(index_locations(store, b, WIDE, v, complete=False)[0]) == {mol(i) for i in range(10, 20)}
@@ -1752,3 +1752,16 @@ def test_s4_a_model_id_limits_the_listing(project):
   write(NARROW, v, b, narrow_rows(range(3)))
   assert IsauraInspect(model_id="_", model_version="_").inspect_models(b) == []  # ersilia's call
   assert [r["model"] for r in IsauraInspect(model_id=NARROW).inspect_models(b)] == [f"{NARROW}/{v}"]
+
+
+# --- S2/S3: one writer core ------------------------------------------------------------------------
+@pytest.mark.parametrize("model,rows", KINDS)
+def test_s2_write_merges_access_tags_once_per_molecule(project, model, rows):
+  b, v, store = project["bucket"], project["version"], project["store"]
+  write(model, v, b, rows(range(0, 3)))
+  set_project_access(store, b, "private")
+  write(model, v, b, rows(range(0, 5)))  # 0-2 already stored: only 3-4 are new
+  tags = stored_access_tags(store, b, model, v)
+  assert tags == {**{mol(i): "public" for i in range(3)}, **{mol(i): "private" for i in (3, 4)}}
+  raw = json.loads(store.client.get_object(Bucket=b, Key=f"{get_base(model, v)}/{ACCESS_FILE}")["Body"].read())
+  assert len(raw) == 5  # one record per molecule

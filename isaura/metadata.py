@@ -141,23 +141,6 @@ def fetch_schema_from_github(model_id):
   raise RuntimeError(f"no usable metadata for {model_id} on GitHub ({', '.join(codes)})")
 
 
-def write_access_file(existed, data, access, dir):
-  """Write or merge an access metadata JSON file mapping inputs to their access level.
-
-  Args:
-      existed: Existing list of access records (or None if file is new).
-      data: List of new input SMILES strings to add.
-      access: Access level string ("public" or "private").
-      dir: Local file path to write the JSON to.
-  """
-  if data:  # errors propagate (P3): a tag file that silently failed to write must not be uploaded
-    m = [{"input": i, "access": access} for i in data]
-    if existed:
-      m = m + existed
-    with open(dir, "w") as f:
-      json.dump(m, f, indent=2)
-
-
 def docker_is_installed() -> bool:
   """Return True if the docker CLI is available on PATH."""
   try:
