@@ -169,7 +169,7 @@ A read-only scan of all 219 model versions on the remote store (2026-12-21) foun
 - **One change per commit**, with a message that says what changed and why (e.g. "fix: CSV writer works on pyarrow 21"). Performance changes include their benchmark numbers in the message. The history must tell the story, because the final diff will be too big to review in one go.
 - **Merge `main` into the branch regularly** (weekly, or whenever `main` changes), so conflicts stay small. `main` is frozen except for urgent fixes.
 - **Exception for urgent bugs:** a small bug fix that users need now (for example `isaura read -o` on pyarrow 21) can also go to `main` as a 2.4.x patch release.
-- **Keep ersilia working:** `isaura.manage` stays importable with the old names after the module split, because ersilia imports from it. Run `ersilia serve` against the branch at the end of each workstream, not only before the release.
+- **Keep ersilia working:** `isaura.manage` stays importable with the old names after the module split, because ersilia imports from it.
 - **Mark each workstream's end** with a git tag (`ws0-done`, `ws1-done`, …) and a full labelled benchmark run (`bench.py run --label <stage>`), so every stage in the final report points to a known commit.
 
 ## Order and links with the AWS migration
