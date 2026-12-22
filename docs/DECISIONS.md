@@ -140,7 +140,9 @@ on this machine: `-rw-rw-r--`). *Done* (cba3087: `~/.isaura/.env` is owner-only,
 `test_p11_*`). Behaviour change: no.
 
 **P12. The local MinIO listens on all network interfaces** with fixed credentials
-(`isaura/configs/docker-compose.yml`). *Proposed.* Anyone on the same network can read and write the
+(`isaura/configs/docker-compose.yml`). *Done* (December 2026: ports bound to `127.0.0.1`, container `isaura-minio`; `isaura engine
+--start` replaces an old `minio` container, data in `~/minio-data` is kept, and `--status` points to
+that; tests `test_p12_*`). Anyone on the same network can read and write the
 local store. **Change:** bind to `127.0.0.1`; rename the container from `minio` to `isaura-minio`.
 
 ---

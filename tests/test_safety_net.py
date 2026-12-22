@@ -1287,3 +1287,40 @@ def test_r10_new_temp_folders_carry_the_process_id():
     assert os.path.basename(path).startswith(f"isaura_reader_p{os.getpid()}_")
   finally:
     cleanup_temp_dir(path)
+
+
+# --- local MinIO listens on this computer only, container isaura-minio (P12) -----------------------
+
+
+def test_p12_compose_binds_minio_to_localhost_as_isaura_minio():
+  import yaml
+
+  compose = Path(__file__).resolve().parents[1] / "isaura" / "configs" / "docker-compose.yml"
+  svc = yaml.safe_load(compose.read_text())["services"]["minio"]
+  assert svc["container_name"] == "isaura-minio"
+  assert svc["ports"] and all(str(p).startswith("127.0.0.1:") for p in svc["ports"])
+
+
+@pytest.mark.parametrize("present,expected", [
+  ({"isaura-minio": "Up 2 hours"}, ["isaura-minio"]),
+  ({"minio": "Up 12 days"}, ["isaura-minio", "minio (old name)"]),
+  ({}, ["isaura-minio"]),
+])
+def test_p12_engine_status_names_the_container_and_spots_the_old_one(monkeypatch, present, expected):
+  import subprocess as sp
+  import isaura.metadata as md
+
+  monkeypatch.setattr(md, "docker_is_installed", lambda: True)
+  monkeypatch.setattr(md, "docker_is_running", lambda: True)
+
+  def fake_run(cmd, **kw):
+    name = cmd[cmd.index("--filter") + 1].removeprefix("name=^").removesuffix("$")
+    return sp.CompletedProcess(cmd, 0, stdout=present.get(name, ""), stderr="")
+
+  monkeypatch.setattr(md.subprocess, "run", fake_run)
+  rows = md.get_engine_status()["containers"]
+  assert [r["name"] for r in rows] == expected
+  if not present:
+    assert rows[0]["status"] == "not created"
+  if "minio" in present:
+    assert "isaura engine --start" in rows[1]["status"]

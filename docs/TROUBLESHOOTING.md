@@ -285,7 +285,7 @@ Include:
 * Logs (last 200 lines):
 
   ```bash
-  docker logs <minio_container> --tail 200
+  docker logs isaura-minio --tail 200
   docker logs <milvus_container> --tail 200
   docker logs <nns_container> --tail 200
   ```

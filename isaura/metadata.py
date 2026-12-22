@@ -176,6 +176,21 @@ def docker_is_running() -> bool:
     return False
 
 
+ENGINE_CONTAINER = "isaura-minio"
+OLD_ENGINE_CONTAINER = "minio"  # name before P12; `isaura engine --start` replaces it
+
+
+def _container_status(name):
+  try:
+    result = subprocess.run(
+      ["docker", "ps", "-a", "--filter", f"name=^{name}$", "--format", "{{.Status}}"],
+      capture_output=True, text=True, timeout=5,
+    )
+    return result.stdout.strip() or None
+  except Exception:
+    return "unknown"
+
+
 def get_engine_status() -> dict:
   """Return the status of Docker and the isaura containers.
 
@@ -185,16 +200,14 @@ def get_engine_status() -> dict:
   running = docker_is_installed() and docker_is_running()
   containers = []
   if running:
-    for name in ["minio"]:
-      try:
-        result = subprocess.run(
-          ["docker", "ps", "-a", "--filter", f"name=^{name}$", "--format", "{{.Status}}"],
-          capture_output=True, text=True, timeout=5,
-        )
-        status = result.stdout.strip() or "not created"
-      except Exception:
-        status = "unknown"
-      containers.append({"name": name, "status": status})
+    status = _container_status(ENGINE_CONTAINER)
+    containers.append({"name": ENGINE_CONTAINER, "status": status or "not created"})
+    old = None if status else _container_status(OLD_ENGINE_CONTAINER)
+    if old:
+      containers.append({
+        "name": f"{OLD_ENGINE_CONTAINER} (old name)",
+        "status": f"{old}; run 'isaura engine --start' to replace it with {ENGINE_CONTAINER} (data is kept)",
+      })
   return {"docker": running, "containers": containers}
 
 

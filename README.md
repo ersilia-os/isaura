@@ -69,7 +69,7 @@ Make sure Docker Desktop is open, then run:
 isaura engine --start
 ```
 
-This starts a local MinIO instance and automatically creates the `isaura-public` and `isaura-private` buckets. You can explore the MinIO console at `http://localhost:9001` (user: `minioadmin123`, password: `minioadmin1234`).
+This starts a local MinIO instance and automatically creates the `isaura-public` and `isaura-private` buckets. You can explore the MinIO console at `http://localhost:9001` (user: `minioadmin123`, password: `minioadmin1234`). The local store (container `isaura-minio`) only accepts connections from this computer.
 
 ---
 
