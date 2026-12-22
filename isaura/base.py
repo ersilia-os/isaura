@@ -53,6 +53,22 @@ from isaura.helpers import (
 )
 
 
+CLOUD_PRIVATE_BUCKET = "isaura-private"
+
+
+def cloud_credentials(bucket):
+  """R3: endpoint and key pair for a remote bucket: the private pair for isaura-private, else the
+  public pair. Raises IsauraError when that pair is not configured; never falls back to local keys."""
+  import isaura.const as c
+
+  private = bucket == CLOUD_PRIVATE_BUCKET
+  ak, sk = (c.MINIO_PRIV_CLOUD_AK, c.MINIO_PRIV_CLOUD_SK) if private else (c.MINIO_CLOUD_AK, c.MINIO_CLOUD_SK)
+  if not ak or not sk:
+    which = "private" if private else "public"
+    raise IsauraError(f"No remote {which} credentials configured for '{bucket}'. Run 'isaura configure --remote' first.")
+  return {"endpoint": c.MINIO_ENDPOINT_CLOUD, "access": ak, "secret": sk}
+
+
 def new_chunk_idx(after=0):
   """Number for a new chunk file, unique across machines (P8) and increasing in time.
 

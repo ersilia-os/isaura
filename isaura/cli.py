@@ -265,10 +265,10 @@ def pull(input_file, project_name, model, version, verbose):
     logger.set_verbosity(True)
   pn = project_name
   if version is None:
-    from isaura.base import MinioStore
-    from isaura.const import MINIO_ENDPOINT_CLOUD, MINIO_CLOUD_AK, MINIO_CLOUD_SK
+    from isaura.base import MinioStore, cloud_credentials
+    creds = cloud_credentials(pn)  # R3: missing keys fail here, with a clear message
     try:
-      _store = MinioStore(endpoint=MINIO_ENDPOINT_CLOUD, access=MINIO_CLOUD_AK, secret=MINIO_CLOUD_SK)
+      _store = MinioStore(**creds)
       version = _resolve_version(model, pn, _store)
       console.print(f"[dim]No version specified — using latest: {version}[/dim]")
     except Exception:
@@ -444,8 +444,8 @@ def cmd_inspect(model_id, version, project_name, input_file, output_file, cloud)
   """Check which molecules from an input CSV are already stored for a model."""
   from isaura.base import MinioStore
   if cloud:
-    from isaura.const import MINIO_ENDPOINT_CLOUD, MINIO_CLOUD_AK, MINIO_CLOUD_SK
-    _store = MinioStore(endpoint=MINIO_ENDPOINT_CLOUD, access=MINIO_CLOUD_AK, secret=MINIO_CLOUD_SK)
+    from isaura.base import cloud_credentials
+    _store = MinioStore(**cloud_credentials(project_name))
   else:
     from isaura.const import MINIO_ENDPOINT, MINIO_LOCAL_AK, MINIO_LOCAL_SK
     _store = MinioStore(endpoint=MINIO_ENDPOINT, access=MINIO_LOCAL_AK, secret=MINIO_LOCAL_SK)
@@ -495,13 +495,8 @@ def cmd_inspect_models(project_name, cloud):
       )
     sys.exit(1)  # R9: errors exit non-zero so scripts can detect them
   if cloud:
-    from isaura.const import MINIO_CLOUD_AK
-    if not MINIO_CLOUD_AK:
-      console.print(
-        "[yellow]No remote credentials configured.[/] "
-        "Run [bold]isaura configure --remote[/bold] first."
-      )
-      sys.exit(1)
+    from isaura.base import cloud_credentials
+    cloud_credentials(project_name)  # R3: raises (CLI prints, exits 1) if this bucket's keys are missing
   insp = IsauraInspect(cloud=cloud)
   insp._clients(project_name)
   try:
@@ -531,16 +526,11 @@ def cmd_inspect_models(project_name, cloud):
 @click.option("--remote", "-r", "cloud", is_flag=True, default=False, help="List projects in the remote store instead of local")
 def info(cloud):
   """List available projects (buckets) in the local or remote store."""
-  from isaura.base import MinioStore
-  from isaura.const import (
-    MINIO_ENDPOINT, MINIO_LOCAL_AK, MINIO_LOCAL_SK,
-    MINIO_ENDPOINT_CLOUD, MINIO_CLOUD_AK, MINIO_CLOUD_SK,
-  )
+  from isaura.base import MinioStore, cloud_credentials
+  from isaura.const import MINIO_ENDPOINT, MINIO_LOCAL_AK, MINIO_LOCAL_SK
   if cloud:
-    if not MINIO_CLOUD_AK:
-      console.print("[yellow]No cloud credentials configured.[/] Run [bold]isaura configure --remote[/bold] first.")
-      sys.exit(1)  # R9
-    endpoint, access, secret = MINIO_ENDPOINT_CLOUD, MINIO_CLOUD_AK, MINIO_CLOUD_SK
+    c = cloud_credentials("isaura-public")  # R3/R9: missing keys raise; the CLI prints and exits 1
+    endpoint, access, secret = c["endpoint"], c["access"], c["secret"]
     title = "Remote projects"
   else:
     endpoint, access, secret = MINIO_ENDPOINT, MINIO_LOCAL_AK, MINIO_LOCAL_SK
@@ -604,8 +594,8 @@ def cmd_stats(project_name, cloud, output_dir, isaura_dir):
   """Generate a JSON inventory of all models stored in a project bucket."""
   from isaura.base import MinioStore
   if cloud:
-    from isaura.const import MINIO_ENDPOINT_CLOUD, MINIO_CLOUD_AK, MINIO_CLOUD_SK
-    MinioStore(endpoint=MINIO_ENDPOINT_CLOUD, access=MINIO_CLOUD_AK, secret=MINIO_CLOUD_SK).require_bucket(project_name)
+    from isaura.base import cloud_credentials
+    MinioStore(**cloud_credentials(project_name)).require_bucket(project_name)
   else:
     from isaura.const import MINIO_ENDPOINT, MINIO_LOCAL_AK, MINIO_LOCAL_SK
     MinioStore(endpoint=MINIO_ENDPOINT, access=MINIO_LOCAL_AK, secret=MINIO_LOCAL_SK).require_bucket(project_name)

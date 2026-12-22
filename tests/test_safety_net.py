@@ -1382,3 +1382,51 @@ def test_r1_cli_prints_isaura_errors_and_exits_1(s3):
   r = _run_cli("read", "-m", "eosnarw", "-v", "v1", "-pn", "no-such-project-r1", "-i", __file__)
   assert r.exit_code == 1 and "does not exist" in r.output
   assert r.exception is None or isinstance(r.exception, SystemExit)
+
+
+# --- cloud keys come from one helper, never from the local keys (R3) ----------------------------------
+
+
+@pytest.fixture
+def distinct_cloud_keys(monkeypatch):
+  import isaura.const as c
+
+  keys = {"MINIO_CLOUD_AK": "pubak", "MINIO_CLOUD_SK": "pubsk", "MINIO_PRIV_CLOUD_AK": "privak", "MINIO_PRIV_CLOUD_SK": "privsk"}
+  for k, v in keys.items():
+    monkeypatch.setattr(c, k, v)
+  return keys
+
+
+def test_r3_private_bucket_uses_the_private_pair(distinct_cloud_keys):
+  from isaura.base import cloud_credentials
+  from isaura.manage import IsauraInspect
+
+  assert cloud_credentials("isaura-private")["access"] == "privak"
+  assert cloud_credentials("isaura-public")["access"] == "pubak"
+  assert cloud_credentials("some-project")["access"] == "pubak"
+  insp = IsauraInspect(cloud=True)
+  assert insp._creds("isaura-private")["access"] == "privak"  # was the public pair (pull/inspect/stats)
+
+
+@pytest.mark.parametrize("missing,bucket", [
+  ("MINIO_CLOUD_AK", "isaura-public"), ("MINIO_CLOUD_SK", "isaura-public"), ("MINIO_PRIV_CLOUD_AK", "isaura-private"),
+])
+def test_r3_missing_cloud_keys_fail_instead_of_using_local_keys(distinct_cloud_keys, monkeypatch, missing, bucket):
+  import isaura.const as c
+  from isaura.base import cloud_credentials
+
+  monkeypatch.setattr(c, missing, None)
+  with pytest.raises(IsauraError, match="isaura configure --remote"):
+    cloud_credentials(bucket)
+
+
+def test_r3_pull_without_cloud_keys_fails_before_contacting_the_cloud(project, monkeypatch, tmp_path):
+  import isaura.const as c
+  from isaura.manage import IsauraPull
+
+  monkeypatch.setattr(c, "MINIO_CLOUD_AK", None)
+  inp = tmp_path / "in.csv"
+  inp.write_text("input\nCCO\n")
+  with IsauraPull(model_id=NARROW, model_version="v1", bucket=project["bucket"], input_csv=str(inp)) as pl:
+    with pytest.raises(IsauraError, match="isaura configure --remote"):
+      pl.pull()

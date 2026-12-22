@@ -13,7 +13,7 @@ from rich.progress import (
   TimeRemainingColumn,
 )
 from isaura.errors import IsauraError
-from isaura.base import _BaseTransfer, BloomIndex, TrancheState, LocationSink, PendingKeys, molecule_keys, bucket_access, download_if_exists, build_location_index, drop_repeated_keys, scan_chunk_locations, read_complete_keys, MinioStore, DuckDBMinio, _S3RangeFile, upload_catalog_json, read_catalog, resolve_output_dimension, stored_columns, stored_schema
+from isaura.base import cloud_credentials, _BaseTransfer, BloomIndex, TrancheState, LocationSink, PendingKeys, molecule_keys, bucket_access, download_if_exists, build_location_index, drop_repeated_keys, scan_chunk_locations, read_complete_keys, MinioStore, DuckDBMinio, _S3RangeFile, upload_catalog_json, read_catalog, resolve_output_dimension, stored_columns, stored_schema
 from isaura.helpers import (
   ACCESS_FILE,
   BLOOM_FILENAME,
@@ -26,10 +26,6 @@ from isaura.helpers import (
   INPUT_C,
   MINIO_ENDPOINT_CLOUD,
   MIN_NNS_RESULT_SIZE,
-  MINIO_CLOUD_AK as mcak,
-  MINIO_CLOUD_SK as mcsk,
-  MINIO_PRIV_CLOUD_AK as mcpak,
-  MINIO_PRIV_CLOUD_SK as mcpsk,
   PUSH_WORKERS,
   ReadProgress,
   StreamingCsvSink,
@@ -1105,6 +1101,11 @@ def _rename_col(batches, src, dst):
     yield chunk
 
 
+def _reader_creds(c):
+  """cloud_credentials() as IsauraReader keyword arguments."""
+  return {"endpoint": c["endpoint"], "access_key": c["access"], "secrete": c["secret"]}
+
+
 class IsauraCopy(_BaseTransfer):
   """Copies a model's data from a staging bucket to the public and/or private buckets.
 
@@ -1417,9 +1418,7 @@ class IsauraPull(_BaseTransfer):
       input_csv=self.input_csv,
       approximate=False,
       bucket=self.bucket,
-      endpoint=MINIO_ENDPOINT_CLOUD,
-      access_key=mcak,
-      secrete=mcsk,
+      **_reader_creds(cloud_credentials(self.bucket)),
     ) as r:
       if r.output_dimension is not None:
         self._output_dimension = r.output_dimension  # C6: keep the cloud model's layout locally
@@ -1525,10 +1524,7 @@ class IsauraPush:
     prefix = get_pref(self.model_id, self.model_version) + "/"
     skip_suffixes = (BLOOM_FILENAME, INDEX_FILE, CATALOG_FILE)
     has_data = False
-    for access, src_bucket, mck, mcs in [
-      ("public", PUB, mcak, mcsk),
-      ("private", PRI, mcpak, mcpsk),
-    ]:
+    for access, src_bucket in [("public", PUB), ("private", PRI)]:
       if not self._bucket_exists(local_store, src_bucket):
         logger.warning(f"[push] local bucket {src_bucket} does not exist. Skipping {access}.")
         continue
@@ -1541,7 +1537,7 @@ class IsauraPush:
         continue
       has_data = True
       dst_bucket = f"isaura-{access}"
-      cloud_store = MinioStore(endpoint=MINIO_ENDPOINT_CLOUD, access=mck, secret=mcs)
+      cloud_store = MinioStore(**cloud_credentials(dst_bucket))
       cloud_store.ensure_bucket(dst_bucket)
       tmpdir = make_temp("isaura_push_")
       logger.debug(
@@ -1647,11 +1643,7 @@ class IsauraInspect:
     """Return MinioStore constructor kwargs for the given bucket (local or cloud credentials)."""
     if not self.cloud:
       return {"endpoint": self.endpoint}
-    if bucket == PUB:
-      return {"endpoint": MINIO_ENDPOINT_CLOUD, "access": mcak, "secret": mcsk}
-    if bucket == PRI:
-      return {"endpoint": MINIO_ENDPOINT_CLOUD, "access": mcpak, "secret": mcpsk}
-    return {"endpoint": MINIO_ENDPOINT_CLOUD}
+    return cloud_credentials(bucket)
 
   def _clients(self, bucket):
     k = (bucket, self.cloud, self.endpoint)

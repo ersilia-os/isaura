@@ -248,7 +248,10 @@ unreadable. A stale cloud IP is the fallback endpoint. **Change:** one settings 
 written at import, shell wins over `.env`, `ISAURA_` prefix, layout values fixed, no hardcoded
 endpoint.
 
-**R3. Cloud credentials fall back to local ones.** *Proposed.* With cloud keys unset, isaura sends the
+**R3. Cloud credentials fall back to local ones.** *Done* (December 2026: every remote store gets its keys from
+`cloud_credentials(bucket)`: the private pair for `isaura-private`, the public pair otherwise; a
+missing pair raises "run isaura configure --remote" instead of sending the local keys; tests
+`test_r3_*`). With cloud keys unset, isaura sends the
 local keys to the cloud endpoint ([base.py:198](../isaura/base.py#L198)). `pull`, `inspect` and
 `stats` use the public key pair even for `isaura-private`, unlike `push`. **Change:** one
 `cloud_credentials(bucket)` helper; require explicit keys.
