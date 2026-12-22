@@ -300,6 +300,11 @@ named with their creator's process id; the first temp folder a process makes rem
 folders whose process is gone, and folders from older versions (no id) untouched for 24 hours, then
 logs how much it freed; tests `test_r10_*`).
 
+**R11. Exact pins `pandas==2.3.0`, `psutil==7.0.0`** stop isaura installing next to anything that needs
+another version. *Done* (December 2026): `pandas>=2.2,<3`, `psutil>=5.9`. The full suite passes with
+the oldest (pandas 2.2.3, psutil 5.9.8) and with pandas 2.3.0. Under pandas 3.1 values are identical but
+text columns come back as `str` instead of `object`, so pandas 3 stays out until that is decided.
+
 ---
 
 ## 5. Simplify (no behaviour change unless stated)
