@@ -304,43 +304,50 @@ logs how much it freed; tests `test_r10_*`).
 
 ## 5. Simplify (no behaviour change unless stated)
 
-**S1. One read engine instead of six combinations.** `read()`, `read_batched(ordered=True/False)` ×
+*Decided* (22 December 2026): all go except S7. Order: S10, S11, S6, S9, S5, S4, S2+S3, S1, S8.
+
+**S1. One read engine instead of six combinations.** *Decided: go.* Half done by C3 (`read()` and
+`read_batched()` share one path); left: the bounded reorder for large narrow reads, and transfers reuse
+the reader's engine choice. `read()`, `read_batched(ordered=True/False)` ×
 DuckDB / stream / wide. `read()` becomes `concat(read_batched())`; one source iterator per mode; the
 bounded external reorder replaces the unbounded in-memory one (`stream_parquet_filtered_ordered`
 keeps every row as a dict). Fixes C3 in one place.
 
-**S2. One writer core.** `IsauraWriter.write` and `_SinkWriter` duplicate the dedupe, register, flush
+**S2. One writer core.** *Decided: go, with S3.* `IsauraWriter.write` and `_SinkWriter` duplicate the dedupe, register, flush
 and finalize logic and have drifted (merge vs overwrite of `access.json`, raise vs swallow). Share
 one core with a type-policy parameter (strict for writes, lossless for copies).
 
-**S3. One chunk path.** `ChunkState` has row-dict and DataFrame twins of every method
+**S3. One chunk path.** *Decided: go, with S2.* `ChunkState` has row-dict and DataFrame twins of every method
 (`flush`/`flush_df`, `_write_chunk`/`_write_chunk_df`, …). Keep the DataFrame/Arrow path only; the
 writer stops buffering up to 2 M Python dicts.
 
-**S4. One chunk-listing helper** (five copies today) and **one "count = catalog, else Parquet footers"
+**S4.** *Decided: go.* **One chunk-listing helper** (five copies today) and **one "count = catalog, else Parquet footers"
 helper** (four copies across `IsauraInspect` and `IsauraStat`, about 680 lines together, which
 disagree on sizes and types).
 
-**S5. One retry policy.** Three hand-written upload-retry loops sit on top of boto's own retries (up
+**S5. One retry policy.** *Decided: go.* Three hand-written upload-retry loops sit on top of boto's own retries (up
 to 15 attempts).
 
-**S6. `IsauraChecker` becomes read-only.** Keep `seen_many` (K10); remove `register`, its checkpoint
+**S6. `IsauraChecker` becomes read-only.** *Decided: go.* Keep `seen_many` (K10); remove `register`, its checkpoint
 counter and `close`, which can only create Bloom/data disagreement.
 
-**S7. Compaction.** Add a step (at `push`, or `isaura compact`) that merges small chunks, since K4 adds
+**S7. Compaction.** *Decided: not now.* First count how many small chunks the models have, then
+decide separately: it rewrites stored data, remote included. Add a step (at `push`, or `isaura compact`) that merges small chunks, since K4 adds
 one per write session. Behaviour change: chunk files.
 
-**S8. Split the two large modules** (`base.py` 1,797 lines, `manage.py` 2,341) as in the plan; keep
+**S8.** *Decided: go, last.* **Split the two large modules** (`base.py` 1,797 lines, `manage.py` 2,341) as in the plan; keep
 `isaura.manage` importable with the old names (ersilia).
 
-**S9. Approximate search (NNS).** *Decided: optional extra* (`pip install isaura[nns]`). Disabled in the CLI, yet `pull` and `persist` still post every
+**S9. Approximate search (NNS).** *Decided: optional, switched on by setting `ISAURA_NNS_ENDPOINT`*
+(an `isaura[nns]` extra would add no packages, so the code could not tell it is on). Disabled in the CLI, yet `pull` and `persist` still post every
 SMILES to `127.0.0.1:8080` with no timeout, and ersilia can still pass `approximate=True`.
-Without the extra, nothing is posted and `approximate=True` raises a clear error.
+Without the setting, nothing is posted and `approximate=True` raises a clear error.
 
-**S10. Imports.** `helpers.py` star-imports `const` and `utils` and re-exports from eight modules under
+**S10. Imports.** *Decided: go.* `isaura.helpers.logger` stays (ersilia). `helpers.py` star-imports `const` and `utils` and re-exports from eight modules under
 `noqa`, which hides dead code from ruff. Internal modules import from the real module.
 
-**S11. Naming.** `self.access_key` is the `access.json` object key while the `access_key` parameter is a
+**S11. Naming.** *Decided: go.* Names in the code only: the `tranches/` storage folder and the dummy
+`[1,1]` values in `index.json` stay (older isaura versions may read them). `self.access_key` is the `access.json` object key while the `access_key` parameter is a
 credential; `STORE_DIRECTORY` is the temp directory; `secrete`; `writter`; tranche leftovers
 (`TrancheState`, `tranches`, dummy `rc=(1,1)` coordinates).
 
