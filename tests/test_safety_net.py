@@ -1090,3 +1090,15 @@ def test_r5_missing_project_still_suggests_create(s3, capsys):
     s3.require_bucket("no-such-project-r5")
   out = " ".join(re.sub(r"\x1b\[[0-9;]*m", "", capsys.readouterr().out).split())
   assert "isaura create" in out
+
+
+# --- persist has no -o dump option (C15) ------------------------------------------------------------
+
+
+def test_c15_persist_has_no_output_dir_option():
+  from click.testing import CliRunner
+  from isaura.cli import cli
+
+  r = CliRunner().invoke(cli, ["persist", "-m", "eosnarw", "-pn", "x", "-o", "/tmp/x"])
+  assert r.exit_code != 0 and "No such option" in r.output
+  assert "--output-dir" not in CliRunner().invoke(cli, ["persist", "--help"]).output

@@ -1673,20 +1673,18 @@ class _BaseTransfer:
   context-manager protocol so resources are cleaned up with `with` blocks.
 
   Subclasses in manage.py implement specific operations by calling the
-  helper methods here (select_rows, _pull, _copy, _dump, etc.).
+  helper methods here (_pull_batched, _copy, etc.).
 
   Args:
       model_id: Ersilia model identifier (e.g. "eos1234").
       model_version: Model version string.
       bucket: MinIO bucket to operate on.
-      output_dir: Local directory for dump operations (copy to local filesystem).
   """
 
-  def __init__(self, model_id, model_version, bucket, output_dir=None):
+  def __init__(self, model_id, model_version, bucket):
     self.model_id = model_id
     self.model_version = model_version
     self.bucket = bucket
-    self.output_dir = output_dir
     self.base = get_pref(model_id, model_version)
     self.tranches = get_base(model_id, model_version)
     self.collection = get_coll(self.model_id, self.model_version)
@@ -1917,31 +1915,12 @@ class _BaseTransfer:
     )
     return (tp, 0)
 
-  def _dump(self):
-    """Download every object in the bucket to self.output_dir, preserving key paths."""
-    os.makedirs(self.output_dir, exist_ok=True)
-    paginator = self.store.client.get_paginator("list_objects_v2")
-    pages = paginator.paginate(Bucket=self.bucket)
-    found = False
-    for page in pages:
-      for obj in page.get("Contents", []):
-        found = True
-        key = obj["Key"]
-        local_path = os.path.join(self.output_dir, key)
-        os.makedirs(os.path.dirname(local_path), exist_ok=True)
-        logger.info(f"dumping from minio://{self.bucket}/{key} -> {local_path}")
-        self.store.download_file(self.bucket, key, local_path)
-    if not found:
-      logger.info(f"bucket empty: {self.bucket}")
-
   def _copy(self, meta_list):
     """Route rows from the source bucket to the public and/or private buckets based on access metadata.
 
     Reads all rows for the wanted inputs, splits them by access level ("private" →
     isaura-private, "public" → isaura-public; any other tag raises), and writes each subset via
     a _SinkWriter. Also registers all copied inputs with the NNS service.
-
-    If self.output_dir is set, falls back to _dump() instead (local filesystem copy).
 
     Args:
         meta_list: List of dicts with "input" and "access" keys defining routing.
@@ -1950,9 +1929,6 @@ class _BaseTransfer:
         Tuple of (rows_written_to_private, rows_written_to_public).
     """
     t0 = time.time()
-    if self.output_dir is not None:
-      self._dump()
-      return
     route = {}
     bad = []
     for d in meta_list:

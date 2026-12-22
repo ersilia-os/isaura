@@ -107,7 +107,6 @@ opt_force_flag = click.option(
   is_flag=True,
   help="Allow writes to default isaura-public or isaura-private buckets",
 )
-opt_dump_outdir = click.option("--output-dir", "-o", required=False, help="Local output directory")
 opt_approx = click.option(
   "--approximate",
   "-nn",
@@ -254,21 +253,20 @@ def push(project_name, model, version, verbose):
 
 
 @cli.command("persist")
-@apply_opts(opt_model, opt_version, opt_project_req, opt_dump_outdir)
+@apply_opts(opt_model, opt_version, opt_project_req)
 @click.option("--verbose", "-V", is_flag=True, default=False, help="Show detailed internal logs")
-def cp(model, version, project_name, output_dir, verbose):
+def cp(model, version, project_name, verbose):
   """Copy model outputs from a project bucket into the canonical isaura-public/private buckets."""
   if verbose:
     logger.set_verbosity(True)
-  with IsauraCopy(model_id=model, model_version=version, bucket=project_name, output_dir=output_dir) as c:
+  with IsauraCopy(model_id=model, model_version=version, bucket=project_name) as c:
     priv, pub = c.copy()
-  if output_dir is None:
-    parts = []
-    if pub:
-      parts.append(f"[bold]{pub}[/bold] → isaura-public")
-    if priv:
-      parts.append(f"[bold]{priv}[/bold] → isaura-private")
-    console.print(f"[green]✓[/green] [bold]{model}/{version}[/bold] copied: {', '.join(parts) if parts else 'nothing new'}")
+  parts = []
+  if pub:
+    parts.append(f"[bold]{pub}[/bold] → isaura-public")
+  if priv:
+    parts.append(f"[bold]{priv}[/bold] → isaura-private")
+  console.print(f"[green]✓[/green] [bold]{model}/{version}[/bold] copied: {', '.join(parts) if parts else 'nothing new'}")
 
 
 # @cli.command("move")

@@ -1109,7 +1109,6 @@ class IsauraCopy(_BaseTransfer):
 
   Routing is determined by the access metadata: each input is sent to
   isaura-public or isaura-private based on its "access" field.
-  If output_dir is set, dumps all objects to the local filesystem instead.
   """
 
   def copy(self):
@@ -1402,8 +1401,8 @@ class IsauraPull(_BaseTransfer):
   the requested inputs, then writes them to the local MinIO via _pull_batched.
   """
 
-  def __init__(self, model_id, model_version, bucket, input_csv, output_dir=None):
-    super().__init__(model_id, model_version, bucket, output_dir)
+  def __init__(self, model_id, model_version, bucket, input_csv):
+    super().__init__(model_id, model_version, bucket)
     self.model_id = model_id
     self.model_version = model_version
     self.bucket = bucket
