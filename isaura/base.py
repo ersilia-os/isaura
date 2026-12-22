@@ -1,4 +1,4 @@
-import boto3, collections, duckdb, gc, json, os, pandas as pd, pickle, pyarrow as pa, pyarrow.parquet as pq, random, requests, sqlite3, time, uuid
+import boto3, collections, duckdb, gc, json, os, pandas as pd, pickle, pyarrow as pa, pyarrow.parquet as pq, random, requests, sqlite3, threading, time, uuid
 from isaura.const import INPUT_C as _INPUT_C, INDEX_SQLITE_FILE, INDEX_FORMAT, INDEX_GRANULARITY
 from isaura.errors import IsauraError
 from botocore.config import Config
@@ -349,58 +349,45 @@ class MinioStore:
 
 
 class DuckDBMinio:
-  """Singleton DuckDB connection for querying Parquet files directly on MinIO.
+  """DuckDB connection for querying Parquet files directly on MinIO/S3.
 
-  DuckDB runs entirely in RAM (no database file) and uses its httpfs extension
-  to read Parquet over S3. On first construction the connection is configured
-  with the MinIO endpoint and credentials so that subsequent SQL queries can
-  reference s3:// paths without any extra setup.
-
-  Re-construction with identical settings is a no-op, so this can be safely
-  instantiated multiple times across the codebase.
+  R7: one connection per store (endpoint and keys), shared by every object in this process
+  that uses the same store, and created on the first query. A second store gets its own
+  connection, so it can never re-point the first; code that never queries (wide reads, writes)
+  never opens one or installs DuckDB's httpfs extension.
 
   Args:
       endpoint: MinIO HTTP endpoint URL.
       access: Access key.
       secret: Secret key.
-      threads: Number of DuckDB query threads. Defaults to all available CPUs.
   """
 
-  _instance = None
+  _connections = {}  # (endpoint, access, secret) -> duckdb connection
+  _lock = threading.Lock()
 
-  def __new__(cls, *a, **kw):
-    if cls._instance is None:
-      cls._instance = super().__new__(cls)
-    return cls._instance
+  def __init__(self, endpoint=None, access=None, secret=None):
+    self.endpoint = endpoint or MINIO_ENDPOINT
+    self.access = access or MINIO_LOCAL_AK
+    self.secret = secret or MINIO_LOCAL_SK
 
-  def __init__(self, endpoint=None, access=None, secret=None, threads=None):
-    endpoint = endpoint or MINIO_ENDPOINT
-    access = access or MINIO_LOCAL_AK
-    secret = secret or MINIO_LOCAL_SK
-    threads = threads or max(2, os.cpu_count() or 2)
-    cfg = (endpoint, access, secret, threads)
-    if getattr(self, "_cfg", None) == cfg:
-      return
-    if getattr(self, "con", None):
-      self.con.close()
-    self.endpoint, self.access, self.secret = (endpoint, access, secret)
-    self.con = duckdb.connect(":memory:")
-    self.con.execute("PRAGMA enable_object_cache")
-    self.con.execute(f"PRAGMA threads={cpu_cnt(ratio=1)};")
-    self.con.execute("INSTALL httpfs; LOAD httpfs;")
-    self.con.execute("SET s3_access_key_id=?", [access])
-    self.con.execute("SET s3_secret_access_key=?", [secret])
-    self.con.execute("SET s3_endpoint=?", [endpoint.replace("http://", "").replace("https://", "")])
-    self.con.execute("SET s3_region='us-east-1';")
-    self.con.execute("SET s3_use_ssl=?", [endpoint.startswith("https://")])
-    self.con.execute("SET s3_url_style='path'")
-    self._cfg = cfg
-
-  def close(self):
-    """Close the DuckDB connection and release its memory."""
-    if getattr(self, "con", None):
-      self.con.close()
-      self.con = None
+  @property
+  def con(self):
+    """The connection for this store, created on first use."""
+    key = (self.endpoint, self.access, self.secret)
+    with DuckDBMinio._lock:
+      con = DuckDBMinio._connections.get(key)
+      if con is None:
+        con = duckdb.connect(":memory:")
+        con.execute(f"PRAGMA threads={cpu_cnt(ratio=1)};")
+        con.execute("INSTALL httpfs; LOAD httpfs;")
+        con.execute("SET s3_access_key_id=?", [self.access])
+        con.execute("SET s3_secret_access_key=?", [self.secret])
+        con.execute("SET s3_endpoint=?", [self.endpoint.replace("http://", "").replace("https://", "")])
+        con.execute("SET s3_region='us-east-1';")
+        con.execute("SET s3_use_ssl=?", [self.endpoint.startswith("https://")])
+        con.execute("SET s3_url_style='path'")
+        DuckDBMinio._connections[key] = con
+      return con
 
 
 class BloomIndex:

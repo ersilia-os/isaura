@@ -1572,3 +1572,50 @@ def test_r2_configure_writes_new_names_and_old_ones_for_older_installs(tmp_path,
   assert "ISAURA_MINIO_CLOUD_AK=new" in text and "\nMINIO_CLOUD_AK=new" in text
   assert "\nPUSH_WORKERS" not in text  # only settings isaura 2.4 reads get an old-name copy
   assert _read_env_file(env) == {"ISAURA_MINIO_CLOUD_AK": "new", "ISAURA_PUSH_WORKERS": "3"}
+
+
+# --- one DuckDB connection per store, created on first query (R7) ------------------------------------
+
+
+def _duck_endpoint(d):
+  return d.con.execute("SELECT current_setting('s3_endpoint')").fetchone()[0]
+
+
+def test_r7_a_second_store_does_not_repoint_the_first():
+  """Local reader, then a remote one, then the local one again: it must still query the local store."""
+  from isaura.base import DuckDBMinio
+
+  local = DuckDBMinio(endpoint="http://127.0.0.1:1111", access="ka", secret="sa")
+  assert _duck_endpoint(local) == "127.0.0.1:1111"
+  remote = DuckDBMinio(endpoint="http://127.0.0.1:2222", access="kb", secret="sb")
+  assert _duck_endpoint(remote) == "127.0.0.1:2222"
+  assert _duck_endpoint(local) == "127.0.0.1:1111"
+
+
+def test_r7_same_store_shares_one_connection_and_nothing_opens_until_a_query(monkeypatch):
+  import duckdb
+  from isaura.base import DuckDBMinio
+
+  monkeypatch.setattr(DuckDBMinio, "_connections", {})
+  opened = []
+  real = duckdb.connect
+  monkeypatch.setattr(duckdb, "connect", lambda *a, **k: opened.append(1) or real(*a, **k))
+  a = DuckDBMinio(endpoint="http://127.0.0.1:3333", access="k", secret="s")
+  b = DuckDBMinio(endpoint="http://127.0.0.1:3333", access="k", secret="s")
+  assert opened == []
+  assert a.con is b.con and len(opened) == 1
+
+
+@pytest.mark.parametrize("model,rows", [pytest.param(WIDE, wide_rows, id="wide")])
+def test_r7_wide_write_and_read_never_open_a_duckdb_connection(project, monkeypatch, model, rows):
+  import duckdb
+  from isaura.base import DuckDBMinio
+
+  monkeypatch.setattr(DuckDBMinio, "_connections", {})
+  opened = []
+  real = duckdb.connect
+  monkeypatch.setattr(duckdb, "connect", lambda *a, **k: opened.append(1) or real(*a, **k))
+  b, v = project["bucket"], project["version"]
+  write(model, v, b, rows(range(5)))
+  assert list(read(model, v, b, [mol(i) for i in range(5)])["input"]) == [mol(i) for i in range(5)]
+  assert opened == []

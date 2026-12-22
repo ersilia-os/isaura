@@ -276,7 +276,10 @@ tests `test_r5_*`).
 number of refused objects and up to 5 of them; `destroy` reports "Destroy incomplete" and exits 1;
 tests `test_r6_*`).
 
-**R7. The DuckDB connection is a process-wide singleton.** *Proposed.* Creating one for another endpoint
+**R7. The DuckDB connection is a process-wide singleton.** *Done* (December 2026: one connection per store (endpoint and keys), shared within
+the process and created on the first query, so a second store cannot re-point the first and code
+that never queries (wide reads, writes) never installs httpfs; `close()`, the `threads` argument and
+`PRAGMA enable_object_cache` removed; tests `test_r7_*`). Creating one for another endpoint
 silently re-points every other user of it; `close()` leaves it broken; it installs `httpfs` (needs
 internet) even when unused. **Change:** one connection per configuration, created on first use.
 
@@ -351,7 +354,7 @@ credential; `STORE_DIRECTORY` is the temp directory; `secrete`; `writter`; tranc
 - `_BaseTransfer.select_rows`, `_load_index`, `_pull`, `self.base`, and the unused `self.bi` (which
   downloads the Bloom filter and index on every `persist` and `pull` for nothing).
 - `ChunkState` append path (`_rows_in_remote` and the `open` branches) and `_rows_to_frame`;
-  `BloomIndex.rc`; `DuckDBMinio.close` and its `threads` argument.
+  `BloomIndex.rc`; ~~`DuckDBMinio.close` and its `threads` argument~~ (removed with R7).
 - `IsauraInspect.load_metadata`, `list_available`, `entries_from_chunks`, `find_chunk_keys`,
   `find_any_chunk_key`, `list_objects`, `duckdb_columns`, the `heavy_index` branch and unused
   parameters; unused `IsauraStat` and `IsauraPull` parameters.
@@ -360,7 +363,7 @@ credential; `STORE_DIRECTORY` is the temp directory; `secrete`; `writter`; tranc
   ignored `stats --isaura-dir`, and the "h5" mention in `read -o`.
 - `utils.get_desc`, `utils.split_csv`, `stream._yield_filtered_chunks`,
   `progress.track_write_progress`, `progress.spinner`, `configure.LOCAL_DEFAULTS`,
-  `query.chunked_query_batched` (and its tests), `PRAGMA enable_object_cache` (a no-op in DuckDB 1.3).
+  `query.chunked_query_batched` (and its tests), ~~`PRAGMA enable_object_cache`~~ (removed with R7).
 - Constants `COLLECTION`, `IMMUTABLE_CHUNK_COLS_THRESHOLD`, `WIDE_READ_SLICE`; the NNS constants with S9.
 - Packaging: dependency `tqdm` (unused); add `numpy` and `click` (imported, not declared). Ship only
   `figlet.txt`, `docker-compose.yml` and `minio.Dockerfile` (about 1.3 MB of images ship today);
