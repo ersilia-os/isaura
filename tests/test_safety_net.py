@@ -193,7 +193,7 @@ def test_c3_duplicate_stored_row_returns_one_row_per_input(project):
     store.download_file(b, chunk, local)
     t = pq.read_table(local)
     pq.write_table(t.filter(pd.Series(t.column("input").to_pylist()).eq(mol(1)).to_numpy()), local)
-    store.upload_file(local, b, chunk.replace("chunk_1.parquet", "chunk_2.parquet"))
+    store.upload_file(local, b, later_chunk_key(chunk))
   query = [mol(1), mol(0), mol(1)]
   out = read(NARROW, v, b, query)
   assert list(out["input"]) == query
@@ -396,13 +396,9 @@ def test_two_pushes_of_different_molecules_keep_both(s3, fake_models, model, row
   assert catalog_entries(s3, CLOUD_PUB, model, v) == 30
 
 
-@pytest.mark.xfail(
-  strict=True,
-  reason="Known issue (workstream 2): push copies chunk files by name, so a second machine's "
-  "chunk_1 overwrites the first machine's chunk_1 on the cloud.",
-)
 @pytest.mark.parametrize("model,rows", KINDS)
 def test_pushes_from_two_machines_keep_both(s3, fake_models, monkeypatch, model, rows):
+  """P8: each machine names its chunks uniquely, so the second push cannot overwrite the first."""
   import isaura.manage
 
   v = _unique_version()
@@ -415,8 +411,11 @@ def test_pushes_from_two_machines_keep_both(s3, fake_models, monkeypatch, model,
   write(model, v, machine2, rows(range(15, 30)))
   IsauraPush(model, v, machine2).push()
 
-  first = [mol(i) for i in range(15)]
+  first, second = [mol(i) for i in range(15)], [mol(i) for i in range(15, 30)]
   pd.testing.assert_frame_equal(read(model, v, CLOUD_PUB, first), read(model, v, LOCAL_PUB, first))
+  pd.testing.assert_frame_equal(read(model, v, CLOUD_PUB, second), read(model, v, machine2, second))
+  cloud_chunks = [o["Key"] for o in s3.list_keys(CLOUD_PUB, f"{get_base(model, v)}/") if o["Key"].endswith(".parquet")]
+  assert len(cloud_chunks) == len(set(cloud_chunks)) >= 2
 
 
 # --- Workstream 2 fixes -------------------------------------------------------------------------
@@ -454,6 +453,29 @@ def fail_uploads(monkeypatch, suffix):
   return lambda: monkeypatch.setattr(MinioStore, "upload_file", real)
 
 
+def fail_chunk_uploads_from(monkeypatch, n):
+  """Fail the n-th chunk file upload of this test and every later one (chunk names are unique, P8)."""
+  from isaura.base import MinioStore
+
+  real, count = MinioStore.upload_file, {"chunks": 0}
+
+  def broken(self, local, b, key, extra_args=None):
+    if "/chunk_" in key and key.endswith(".parquet"):
+      count["chunks"] += 1
+      if count["chunks"] >= n:
+        raise RuntimeError(f"simulated upload failure for {key}")
+    return real(self, local, b, key, extra_args)
+
+  monkeypatch.setattr(MinioStore, "upload_file", broken)
+  return lambda: monkeypatch.setattr(MinioStore, "upload_file", real)
+
+
+def later_chunk_key(key):
+  """A chunk key that sorts after `key` (reads take the first stored copy in chunk order)."""
+  head, idx = key.rsplit("/chunk_", 1)
+  return f"{head}/chunk_{int(idx.split('.')[0]) + 1}.parquet"
+
+
 @pytest.mark.parametrize("model,rows,stored", [
   pytest.param(NARROW, narrow_rows, "bloom.pkl", id="narrow-bloom"),
   pytest.param(NARROW, narrow_rows, "index.json", id="narrow-index"),
@@ -488,7 +510,7 @@ def test_p6_push_aborts_when_cloud_bloom_is_unreadable(s3, fake_models, monkeypa
 
 @pytest.mark.parametrize("model,rows", KINDS)
 def test_p9_bloom_never_claims_rows_whose_chunk_failed_to_upload(project, monkeypatch, model, rows):
-  # P9: chunk_1 uploads, chunk_2 fails; the stored filter may claim chunk_1's molecules only.
+  # P9: the first chunk uploads, the second fails; the stored filter may claim the first's molecules only.
   import isaura.base
   import isaura.manage
 
@@ -504,12 +526,12 @@ def test_p9_bloom_never_claims_rows_whose_chunk_failed_to_upload(project, monkey
   everything = [mol(i) for i in range(12)]
   with IsauraWriter(input_csv=None, model_id=model, model_version=v, bucket=b) as w:
     w.max_rows = w.chunk_state.max_rows = 4
-    heal = fail_uploads(monkeypatch, "chunk_2.parquet")
+    heal = fail_chunk_uploads_from(monkeypatch, 2)
     with pytest.raises(RuntimeError, match="simulated"):
       w.write(df=rows(range(12)), show_progress=False)
   assert seen(store, b, model, v, everything) == set(everything[:4])
 
-  # A retry stores the rest once, without duplicating chunk_1's molecules.
+  # A retry stores the rest once, without duplicating the first chunk's molecules.
   heal()
   write(model, v, b, rows(range(12)))
   assert catalog_entries(store, b, model, v) == 12
@@ -1017,7 +1039,7 @@ def test_c9_remove_rebuilds_index_with_repeated_rows(project, tmp_path, model, r
     store.download_file(b, chunk, local)
     t = pq.read_table(local)
     pq.write_table(t.filter(pd.Series(t.column("input").to_pylist()).eq(mol(1)).to_numpy()), local)
-    store.upload_file(local, b, chunk.replace("chunk_1.parquet", "chunk_9.parquet"))
+    store.upload_file(local, b, later_chunk_key(chunk))
   assert remove_mols(model, v, b, [3], tmp_path) == (1, 0)
   survivors = [mol(i) for i in (0, 1, 2, 4)]
   assert stored_index_keys(store, b, model, v) == set(survivors)
@@ -1324,3 +1346,15 @@ def test_p12_engine_status_names_the_container_and_spots_the_old_one(monkeypatch
     assert rows[0]["status"] == "not created"
   if "minio" in present:
     assert "isaura engine --start" in rows[1]["status"]
+
+
+def test_p8_chunk_numbers_are_unique_increasing_and_fit_64_bits():
+  from isaura.base import new_chunk_idx
+
+  prev, seen = 0, set()
+  for _ in range(5000):
+    prev = new_chunk_idx(prev)
+    seen.add(prev)
+  assert len(seen) == 5000 and prev < 2**63
+  assert new_chunk_idx(after=2**62) == 2**62 + 1 or new_chunk_idx(after=2**62) > 2**62
+  assert new_chunk_idx(after=7) > 10**18  # an existing chunk_7 is followed by a time-based number

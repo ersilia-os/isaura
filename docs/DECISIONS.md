@@ -119,11 +119,14 @@ yes (fails instead of corrupting).
 (December 2026). Commit 8fb331a removed the CLI check that required `--force`, and it stays removed.
 **Change:** delete the `--force` option, which is still defined but unused.
 
-**P8. Two-machine `push` overwrites chunks.** *Proposed.* `push` copies chunk files by name, so a second
+**P8. Two-machine `push` overwrites chunks.** *Done* (December 2026: new chunks are named
+`chunk_<n>.parquet` with n = microseconds since 1970 × 1000 plus 3 random digits, always above the
+model's last chunk; unique across machines and increasing in time, so "first stored copy wins" (C3)
+still means first written; still `chunk_<int>`, so isaura 2.4.x reads it; existing files keep their
+names; tests `test_pushes_from_two_machines_keep_both`, `test_p8_*`). `push` copies chunk files by name, so a second
 machine's `chunk_1` replaces the first's; locally, two writers on one model pick the same next chunk
-number ([base.py:854](../isaura/base.py#L854)). Pinned by the strict xfail test
-`test_pushes_from_two_machines_keep_both`. **Change:** unique chunk names (for example a random
-suffix), so files never collide. Behaviour change: chunk file names.
+number ([base.py:854](../isaura/base.py#L854)). Was pinned by a strict xfail test, which now passes.
+**Change:** unique chunk names, so files never collide. Behaviour change: chunk file names.
 
 **P9. The Bloom filter checkpoint is uploaded before the rows it covers.** *Done* (cba3087: molecules join the filter only after their rows are uploaded; tests test_p9_*). Every 50,000
 molecules ([base.py:460](../isaura/base.py#L460)). A crash mid-write leaves the store claiming

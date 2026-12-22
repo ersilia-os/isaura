@@ -1,4 +1,4 @@
-import boto3, collections, duckdb, gc, json, os, pandas as pd, pickle, pyarrow as pa, pyarrow.parquet as pq, requests, sqlite3, sys, time, uuid
+import boto3, collections, duckdb, gc, json, os, pandas as pd, pickle, pyarrow as pa, pyarrow.parquet as pq, random, requests, sqlite3, sys, time, uuid
 from isaura.const import INPUT_C as _INPUT_C, INDEX_SQLITE_FILE, INDEX_FORMAT, INDEX_GRANULARITY
 from botocore.config import Config
 from botocore.exceptions import ClientError
@@ -50,6 +50,16 @@ from isaura.helpers import (
   stream_parquet_filtered,
   cpu_cnt,
 )
+
+
+def new_chunk_idx(after=0):
+  """Number for a new chunk file, unique across machines (P8) and increasing in time.
+
+  Microseconds since 1970 x 1000 plus 3 random digits (fits SQLite's 64-bit INTEGER until 2262),
+  and always above `after`, so chunks a process writes stay in order. Readers of any version
+  parse chunk_<int>.parquet, so the format is unchanged."""
+  idx = (time.time_ns() // 1000) * 1000 + random.randrange(1000)
+  return max(idx, int(after or 0) + 1)
 
 
 class _S3RangeFile:
@@ -1052,15 +1062,10 @@ class ChunkState:
     there is currently an open (not-yet-full) chunk, and its row count.
     Must be called before any flush.
     """
-    keys, t = (self._list_chunks(), "data")
-    if not keys:
-      self.state[t] = {"next": 1, "open": None, "rows": 0}
-      logger.debug("chunk new: next=1")
-      return
-    last = keys[-1]
-    idx = self._chunk_idx(last)
-    self.state[t] = {"next": idx + 1, "open": None, "rows": 0}
-    logger.debug(f"chunk next: {idx + 1}")
+    keys = self._list_chunks()
+    last = self._chunk_idx(keys[-1]) if keys else 0
+    self.state["data"] = {"next": new_chunk_idx(last), "open": None, "rows": 0}
+    logger.debug(f"chunk next: {self.state['data']['next']}")
 
   def _list_chunks(self):
     """Return a sorted list of Parquet chunk keys for this model from MinIO."""
@@ -1229,7 +1234,7 @@ class ChunkState:
       os.remove(self._open_path)
     except Exception:
       pass
-    self.state["data"]["next"] = self._open_idx + 1
+    self.state["data"]["next"] = new_chunk_idx(self._open_idx)
     self._open_path = None
     self._open_idx = None
     self._open_rows = 0
@@ -1357,7 +1362,7 @@ class ChunkState:
           start += take
           logger.debug(f"flush: appended chunk idx={st['next']} +{take} -> {st['rows']}")
         if st["rows"] >= self.max_rows:
-          st["next"] += 1
+          st["next"] = new_chunk_idx(st["next"])
           st["open"] = None
           st["rows"] = 0
           logger.debug(f"flush: closed chunk next={st['next']}")
@@ -1375,10 +1380,10 @@ class ChunkState:
         st["rows"] = take
         logger.debug(f"flush: new open chunk idx={st['next']} rows={take}")
       else:
-        st["next"] += 1
+        st["next"] = new_chunk_idx(st["next"])
         st["open"] = None
         st["rows"] = 0
-        logger.debug(f"flush: full chunk idx={st['next'] - 1} rows={take}")
+        logger.debug(f"flush: full chunk key={os_key} rows={take}")
       remaining -= take
       start += take
 
@@ -1417,7 +1422,7 @@ class ChunkState:
           start += take
           logger.debug(f"flush_df: appended chunk idx={st['next']} +{take} -> {st['rows']}")
         if st["rows"] >= self.max_rows:
-          st["next"] += 1
+          st["next"] = new_chunk_idx(st["next"])
           st["open"] = None
           st["rows"] = 0
       finally:
@@ -1433,7 +1438,7 @@ class ChunkState:
         st["open"] = os_key
         st["rows"] = take
       else:
-        st["next"] += 1
+        st["next"] = new_chunk_idx(st["next"])
         st["open"] = None
         st["rows"] = 0
       remaining -= take

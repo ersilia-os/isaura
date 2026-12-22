@@ -42,6 +42,13 @@ class LocalStore:
         yield {"Key": rel}
 
 
+def _chunk_files(tmp_path):
+  """The model's chunk files in chunk-number order (numbers are unique, not 1, 2, ...: P8)."""
+  d = os.path.join(str(tmp_path), "bucket", "model/v1/tranches/data")
+  names = [n for n in os.listdir(d) if n.startswith("chunk_") and n.endswith(".parquet")]
+  return [os.path.join(d, n) for n in sorted(names, key=lambda n: int(n[6:-8]))]
+
+
 def test_tranche_flush_handles_wide_rows_without_full_frame(tmp_path):
   store = LocalStore(str(tmp_path))
   tranche = TrancheState(store, "bucket", "model/v1/tranches", str(tmp_path), 4)
@@ -56,12 +63,11 @@ def test_tranche_flush_handles_wide_rows_without_full_frame(tmp_path):
   tranche.flush(rows[:3], cols)
   tranche.flush(rows[3:], cols)
 
-  key = os.path.join(str(tmp_path), "bucket", "model/v1/tranches/data/chunk_1.parquet")
+  key, key2 = _chunk_files(tmp_path)
   out = pq.read_table(key).to_pandas()
   assert len(out) == 3
   assert list(out.columns) == cols
 
-  key2 = os.path.join(str(tmp_path), "bucket", "model/v1/tranches/data/chunk_2.parquet")
   out2 = pq.read_table(key2).to_pandas()
   assert len(out2) == 3
   assert list(out2.columns) == cols
@@ -82,8 +88,7 @@ def test_tranche_flush_df_handles_wide_rows_with_immutable_chunks(tmp_path):
   tranche.flush_df(df.iloc[:3], cols)
   tranche.flush_df(df.iloc[3:], cols)
 
-  key1 = os.path.join(str(tmp_path), "bucket", "model/v1/tranches/data/chunk_1.parquet")
-  key2 = os.path.join(str(tmp_path), "bucket", "model/v1/tranches/data/chunk_2.parquet")
+  key1, key2 = _chunk_files(tmp_path)
   out1 = pq.read_table(key1).to_pandas()
   out2 = pq.read_table(key2).to_pandas()
 
@@ -116,7 +121,7 @@ def test_tranche_flush_supports_heterogeneous_column_types(tmp_path):
 
   tranche.flush(rows, cols)
 
-  key = os.path.join(str(tmp_path), "bucket", "model/v1/tranches/data/chunk_1.parquet")
+  (key,) = _chunk_files(tmp_path)
   out = pq.read_table(key).to_pandas()
   assert list(out["input"]) == ["a", "b"]
   assert list(out["mixed"]) == ["1.25", "C1=CC=CC=C1"]
