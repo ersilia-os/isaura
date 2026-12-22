@@ -101,7 +101,7 @@ class ReadProgress:
 
   def __init__(self, total_inputs=None, console=None, description="Reading", writing_description=None):
     self.total_inputs = total_inputs
-    self.console = console or Console(force_terminal=True, stderr=True)
+    self.console = console or Console(stderr=True)  # R8: colours only on a terminal
     self.description = description
     # Shown once the read flips from scanning files to sorting/writing the
     # output. Falls back to the reading label so callers without a distinct

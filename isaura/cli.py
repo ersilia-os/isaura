@@ -82,7 +82,10 @@ class _IsauraGroup(click.RichGroup):
     try:
       return super().invoke(ctx)
     except IsauraError as e:
-      logger.error(str(e))
+      if logger.verbose and e.__cause__ is not None:  # R8: -V shows where the error came from
+        logger.exception(str(e))
+      else:
+        logger.error(str(e))
       sys.exit(1)
 
 

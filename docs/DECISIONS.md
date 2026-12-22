@@ -274,7 +274,10 @@ tests `test_r6_*`).
 silently re-points every other user of it; `close()` leaves it broken; it installs `httpfs` (needs
 internet) even when unused. **Change:** one connection per configuration, created on first use.
 
-**R8. The logger takes over the host's logging.** *Proposed.* `logger.remove()` at import deletes every
+**R8. The logger takes over the host's logging.** *Done* (December 2026: import removes only loguru's untouched default handler,
+never handlers the host added; isaura's console shows only isaura's records (`logger.disable("isaura")`
+silences them); `logger.exception()` logs tracebacks and `-V` shows the cause of an isaura error;
+colours only on a terminal, `FORCE_COLOR=1` forces them; tests `test_r8_*`). `logger.remove()` at import deletes every
 loguru sink in the process; errors are logged as `logger.error(e)`, so tracebacks are lost; ANSI
 colours are forced even when piped. **Change:** add only isaura's own sink; log exceptions with
 tracebacks; detect terminals.

@@ -1,9 +1,14 @@
+import contextlib
+
 from loguru import logger
 from rich.logging import RichHandler
 from rich.console import Console
 
-logger.remove()
-console = Console(force_terminal=True)
+# R8: remove only loguru's untouched default stderr handler (else every message prints twice);
+# handlers the host program added stay. Hosts can silence isaura with logger.disable("isaura").
+with contextlib.suppress(ValueError):
+  logger.remove(0)
+console = Console()  # colours only on a terminal (FORCE_COLOR=1 forces them)
 logger.level("DEBUG", color="<cyan><bold>")
 logger.level("INFO", color="<blue><bold>")
 logger.level("WARNING", color="<white><bold><bg yellow>")
@@ -22,7 +27,8 @@ class Logger:
   """
 
   def __init__(self):
-    self.logger = logger
+    self.logger = logger.bind(isaura=True)  # our console sink shows only isaura's records
+    self._verbose = False
     self._console = None
     self._file = None
     self._log_to_console()
@@ -30,7 +36,7 @@ class Logger:
   def _log_to_console(self, level="INFO"):
     if self._console is not None:
       try:
-        self.logger.remove(self._console)
+        logger.remove(self._console)
       except Exception:
         pass
       self._console = None
@@ -38,7 +44,9 @@ class Logger:
       rich_tracebacks=True, markup=False, log_time_format="%H:%M:%S", show_path=False
     )
     self._rich_console = rich_handler.console
-    self._console = self.logger.add(rich_handler, format="{message}", colorize=True, level=level)
+    self._console = logger.add(
+      rich_handler, format="{message}", level=level, filter=lambda r: r["extra"].get("isaura", False)
+    )
 
   @property
   def console(self):
@@ -47,14 +55,19 @@ class Logger:
   def _unlog_from_console(self):
     if self._console is not None:
       try:
-        self.logger.remove(self._console)
+        logger.remove(self._console)
       except Exception:
         pass
       self._console = None
 
   def set_verbosity(self, verbose):
     """Set console log level: DEBUG when verbose=True, INFO otherwise."""
+    self._verbose = bool(verbose)
     self._log_to_console(level="DEBUG" if verbose else "INFO")
+
+  @property
+  def verbose(self):
+    return self._verbose
 
   def debug(self, text):
     self.logger.debug(text)
@@ -67,6 +80,10 @@ class Logger:
 
   def error(self, text):
     self.logger.error(text)
+
+  def exception(self, text):
+    """Log an error with the traceback of the exception being handled (R8)."""
+    self.logger.opt(exception=True).error(text)
 
   def critical(self, text):
     self.logger.critical(text)

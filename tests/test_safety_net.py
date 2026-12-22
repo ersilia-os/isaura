@@ -1430,3 +1430,44 @@ def test_r3_pull_without_cloud_keys_fails_before_contacting_the_cloud(project, m
   with IsauraPull(model_id=NARROW, model_version="v1", bucket=project["bucket"], input_csv=str(inp)) as pl:
     with pytest.raises(IsauraError, match="isaura configure --remote"):
       pl.pull()
+
+
+# --- the logger leaves the host's logging alone (R8) ------------------------------------------------
+
+
+def _python(code):
+  import subprocess
+  import sys
+
+  r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
+  assert r.returncode == 0, r.stderr
+  return r.stdout + r.stderr
+
+
+def test_r8_importing_isaura_keeps_the_hosts_loguru_handlers():
+  out = _python(
+    "from loguru import logger\n"
+    "seen = []\n"
+    "logger.add(seen.append, format='{message}')\n"
+    "import isaura.manage\n"
+    "logger.info('host message')\n"
+    "assert any('host message' in m for m in seen), seen\n"
+  )
+  assert "host message" not in out  # isaura's console does not print the host's records
+
+
+def test_r8_isaura_messages_print_once_and_without_colour_codes_when_piped():
+  out = _python("from isaura.logging import logger\nlogger.info('hello from isaura')\n")
+  assert out.count("hello from isaura") == 1
+  assert "\x1b[" not in out
+
+
+def test_r8_exception_logs_the_traceback():
+  out = _python(
+    "from isaura.logging import logger\n"
+    "try:\n"
+    "  raise ValueError('the real cause')\n"
+    "except ValueError:\n"
+    "  logger.exception('outer message')\n"
+  )
+  assert "outer message" in out and "ValueError" in out and "the real cause" in out

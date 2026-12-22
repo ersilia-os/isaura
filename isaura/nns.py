@@ -219,6 +219,6 @@ def group_inputs(wanted, index, bloom=None, force=False):
       r, c = index[s]
       g[int(r), int(c)].add(s)
     return g
-  except Exception as e:
-    logger.error(e)
+  except Exception:
+    logger.exception("grouping inputs by index location failed")
     return None
