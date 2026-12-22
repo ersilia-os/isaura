@@ -335,12 +335,12 @@ def rm(model, version, project_name, input_file, verbose, yes):
 @click.option("--project-name", "-pn", required=True, help="Project (bucket) name to destroy")
 @click.option("--model-id", "-m", "model", required=False, default=None, help="If set, destroy only this model's data. Requires --version.")
 @click.option("--version", "-v", required=False, default=None, show_default=True, help="Model version to destroy. Required when --model-id is set.")
-@click.option("--yes", "-y", is_flag=True, default=False, help="Skip confirmation prompt")
+@click.option("--yes", "-y", is_flag=True, default=False, help="Skip the confirmation prompt when destroying a model version. Destroying a whole project always asks.")
 def destroy(project_name, model, version, yes):
   """Destroy a project bucket or a specific model version within it.
 
   \b
-  • Without --model-id: destroys the entire project bucket.
+  • Without --model-id: destroys the entire project bucket (always asks for confirmation).
   • With --model-id and --version: destroys only that model/version combination.
 
   Cannot target isaura-public or isaura-private.
@@ -355,7 +355,7 @@ def destroy(project_name, model, version, yes):
     sys.exit(1)
   store = MinioStore(endpoint=MINIO_ENDPOINT, access=MINIO_LOCAL_AK, secret=MINIO_LOCAL_SK)
   store.require_bucket(project_name)
-  if not yes:
+  if not yes or not model:  # --yes never skips destroying a whole project
     if model:
       console.print(
         f"[yellow]Warning:[/yellow] This will permanently delete all data for "

@@ -1032,8 +1032,11 @@ def _bucket_exists(store, bucket):
   return bucket in {b["Name"] for b in store.client.list_buckets()["Buckets"]}
 
 
-@pytest.mark.parametrize("extra", [[], ["-v", "v1"]], ids=["no-version", "version-without-model"])
-def test_p5_destroy_project_asks_first_and_no_keeps_it(project, extra):
+@pytest.mark.parametrize(
+  "extra", [[], ["-v", "v1"], ["--yes"], ["-v", "v1", "-y"]],
+  ids=["no-version", "version-without-model", "yes", "version-and-yes"],
+)
+def test_p5_destroy_project_always_asks_and_no_keeps_it(project, extra):
   from click.testing import CliRunner
   from isaura.cli import cli
 
@@ -1057,3 +1060,13 @@ def test_p5_canonical_buckets_cannot_be_destroyed_whole(s3):
     r = CliRunner().invoke(cli, ["destroy", "-pn", b, "--yes"])
     assert r.exit_code != 0 and "reserved" in r.output
     assert _bucket_exists(s3, b)
+
+
+def test_p5_destroy_project_without_an_answer_aborts(project):
+  """A script with --yes and no one to answer cannot destroy a whole project."""
+  from click.testing import CliRunner
+  from isaura.cli import cli
+
+  r = CliRunner().invoke(cli, ["destroy", "-pn", project["bucket"], "--yes"], input="")
+  assert r.exit_code != 0
+  assert _bucket_exists(project["store"], project["bucket"])

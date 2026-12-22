@@ -124,7 +124,9 @@ def test_6_destroy_model(cfg, state):
 
 
 def test_7_destroy_project(cfg, state):
-  cli("destroy", "-pn", cfg["src"], "--yes")
+  # --yes does not skip the question for a whole project, so answer it
+  r = subprocess.run(["isaura", "destroy", "-pn", cfg["src"], "--yes"], input="y\n", capture_output=True, text=True)
+  assert r.returncode == 0, r.stderr.strip()
 
 
 def test_8_stats_writes_model_sizes(monkeypatch, tmp_path):
