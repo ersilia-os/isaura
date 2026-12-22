@@ -256,7 +256,9 @@ local `isaura-public`/`isaura-private` now gives an error that says to run `isau
 tests `test_r5_*`).
 
 **R6. `delete_prefix` ignores per-object errors** reported by S3 and counts them as deleted.
-*Proposed.*
+*Done* (December 2026: it counts only deletes S3 confirms, runs every batch, then raises with the
+number of refused objects and up to 5 of them; `destroy` reports "Destroy incomplete" and exits 1;
+tests `test_r6_*`).
 
 **R7. The DuckDB connection is a process-wide singleton.** *Proposed.* Creating one for another endpoint
 silently re-points every other user of it; `close()` leaves it broken; it installs `httpfs` (needs

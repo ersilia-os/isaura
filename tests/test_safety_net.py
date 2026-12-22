@@ -1154,3 +1154,58 @@ def test_p4_create_rejects_names_s3_does_not_allow(s3, name):
   r = _create(name, "public")
   assert r.exit_code != 0 and "Invalid project name" in r.text
   assert name not in {b["Name"] for b in s3.client.list_buckets()["Buckets"]}
+
+
+# --- delete_prefix reports objects S3 refused to delete (R6) -----------------------------------------
+
+
+def _refuse_one_delete(store, monkeypatch, refused_key):
+  real = store.client.delete_objects
+
+  def fake(Bucket, Delete):
+    keep = [o for o in Delete["Objects"] if o["Key"] != refused_key]
+    resp = real(Bucket=Bucket, Delete={"Objects": keep}) if keep else {"Deleted": []}
+    if len(keep) < len(Delete["Objects"]):
+      resp.setdefault("Errors", []).append({"Key": refused_key, "Code": "AccessDenied", "Message": "nope"})
+    return resp
+
+  monkeypatch.setattr(store.client, "delete_objects", fake)
+
+
+def test_r6_delete_prefix_counts_only_confirmed_and_raises_on_refused(s3, monkeypatch):
+  b = f"r6-{uuid.uuid4().hex[:8]}"
+  s3.ensure_bucket(b)
+  for i in range(3):
+    s3.client.put_object(Bucket=b, Key=f"m/v1/f{i}", Body=b"x")
+  _refuse_one_delete(s3, monkeypatch, "m/v1/f1")
+  with pytest.raises(RuntimeError, match=r"1 object\(s\).*2 were.*m/v1/f1.*AccessDenied"):
+    s3.delete_prefix(b, "m/v1/")
+  assert [o["Key"] for o in s3.list_keys(b, "")] == ["m/v1/f1"]
+
+
+def test_r6_delete_prefix_returns_the_confirmed_count(s3):
+  b = f"r6-{uuid.uuid4().hex[:8]}"
+  s3.ensure_bucket(b)
+  for i in range(3):
+    s3.client.put_object(Bucket=b, Key=f"m/v1/f{i}", Body=b"x")
+  assert s3.delete_prefix(b, "m/v1/") == 3
+
+
+def test_r6_destroy_reports_an_incomplete_delete(s3, monkeypatch):
+  from click.testing import CliRunner
+  from isaura.cli import cli
+  import isaura.base
+
+  b = f"r6-{uuid.uuid4().hex[:8]}"
+  s3.ensure_bucket(b)
+  s3.client.put_object(Bucket=b, Key="m/v1/f0", Body=b"x")
+  s3.client.put_object(Bucket=b, Key="m/v1/f1", Body=b"x")
+  real_init = isaura.base.MinioStore.__init__
+
+  def init(self, *a, **kw):
+    real_init(self, *a, **kw)
+    _refuse_one_delete(self, monkeypatch, "m/v1/f1")
+
+  monkeypatch.setattr(isaura.base.MinioStore, "__init__", init)
+  r = CliRunner().invoke(cli, ["destroy", "-pn", b, "-m", "m", "-v", "v1", "--yes"])
+  assert r.exit_code != 0 and "Destroy incomplete" in r.output and "✓" not in r.output

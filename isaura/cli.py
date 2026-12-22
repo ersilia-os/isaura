@@ -391,9 +391,18 @@ def destroy(project_name, model, version, yes):
     if not click.confirm("Proceed?", default=False):
       console.print("[dim]Cancelled.[/dim]")
       return
+  try:
+    if model:
+      with console.status(f"Deleting {model}/{version} from {project_name}...", spinner="dots"):
+        n = store.delete_prefix(project_name, f"{model}/{version}/")
+    else:
+      with console.status(f"Destroying {project_name}...", spinner="dots"):
+        n = store.delete_prefix(project_name, "")
+        store.client.delete_bucket(Bucket=project_name)
+  except RuntimeError as e:  # R6: S3 refused some objects; say so instead of reporting success
+    console.print(f"[red]Destroy incomplete:[/] {e}")
+    sys.exit(1)
   if model:
-    with console.status(f"Deleting {model}/{version} from {project_name}...", spinner="dots"):
-      n = store.delete_prefix(project_name, f"{model}/{version}/")
     if n == 0:
       # Nothing matched — almost always a wrong version/model. Surface it instead of a
       # misleading success, and show which versions do exist (e.g. "v1" vs a typo'd "1").
@@ -406,9 +415,6 @@ def destroy(project_name, model, version, yes):
     else:
       console.print(f"[green]✓[/green] [bold]{model}/{version}[/bold] deleted from [bold]{project_name}[/bold]: {n} objects removed")
   else:
-    with console.status(f"Destroying {project_name}...", spinner="dots"):
-      n = store.delete_prefix(project_name, "")
-      store.client.delete_bucket(Bucket=project_name)
     console.print(f"[green]✓[/green] Project [bold]{project_name}[/bold] destroyed: {n} objects removed")
 
 

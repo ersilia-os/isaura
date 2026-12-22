@@ -297,18 +297,28 @@ class MinioStore:
         yield obj
 
   def delete_prefix(self, bucket, prefix):
-    """Delete all objects under a prefix in batches of 1000. Returns the count deleted."""
+    """Delete all objects under a prefix in batches of 1000. Returns the count deleted.
+
+    R6: counts only what S3 confirms; objects S3 refused raise RuntimeError after every batch ran."""
+    deleted, errors = 0, []
+
+    def _flush(batch):
+      nonlocal deleted
+      resp = self.client.delete_objects(Bucket=bucket, Delete={"Objects": batch}) or {}
+      deleted += len(resp.get("Deleted", []))
+      errors.extend(resp.get("Errors", []))
+
     batch = []
-    deleted = 0
     for obj in self.list_keys(bucket, prefix):
       batch.append({"Key": obj["Key"]})
       if len(batch) == 1000:
-        self.client.delete_objects(Bucket=bucket, Delete={"Objects": batch})
-        deleted += len(batch)
+        _flush(batch)
         batch = []
     if batch:
-      self.client.delete_objects(Bucket=bucket, Delete={"Objects": batch})
-      deleted += len(batch)
+      _flush(batch)
+    if errors:
+      shown = "; ".join(f"{e.get('Key')}: {e.get('Code')} {e.get('Message', '')}".strip() for e in errors[:5])
+      raise RuntimeError(f"{len(errors)} object(s) in {bucket} could not be deleted ({deleted} were): {shown}")
     return deleted
 
 
