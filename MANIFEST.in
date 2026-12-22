@@ -1,2 +1,2 @@
-recursive-include isaura/assets *
+include isaura/assets/figlet.txt
 recursive-include isaura/configs *

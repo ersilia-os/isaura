@@ -379,12 +379,14 @@ none of it. "Dead" means nothing calls it; unless stated, removing it changes no
 - D14. `ISAURA_COLLECTION`, `ISAURA_IMMUTABLE_CHUNK_COLS_THRESHOLD`, `ISAURA_WIDE_READ_SLICE` (nothing
   reads them).
 
-**D. Packaging and repo files.** *Decided: go.*
+**D. Packaging and repo files.** *Done.* The wheel shrinks from 1,617 KB to 288 KB.
 - D15. Dependency `tqdm` (unused). D16. Declare `numpy` and `click` (imported, not declared).
-- D17. Ship only `figlet.txt` and the configs; the PNGs (1.3 MB) stay in the repo for the README.
+- D17. Ship only `figlet.txt` and the configs (`package-data` and `MANIFEST.in`); the PNGs (1.3 MB)
+  stay in the repo for the README.
 - D18. Delete `isaura/assets/isaura.png` (referenced nowhere).
 - D19. `configs/embedEtcd.yaml` and `configs/user.yaml` (approximate-search server configs, only in
-  commented-out lines).
+  commented-out lines). The commented-out Milvus block in `docker-compose.yml` still names them; S9
+  decides its fate.
 - D20. Add `license` and project URLs to `pyproject.toml`.
 - D21. `README.old.md`.
 

@@ -3,6 +3,8 @@ name = "isaura"
 version = "2.4.4"
 description = "A lake of precalculated properties of biomedical entities based on the Ersilia Model Hub"
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.10"
 authors = [
   { name = "Miquel Duran Frigola", email = "miquel@ersilia.io" },
@@ -12,8 +14,10 @@ authors = [
 ]
 dependencies = [
     "boto3>=1.40.35",
+    "click>=8.1",
     "duckdb>=1.3.2,<3",
     "loguru>=0.7.3",
+    "numpy>=1.26",
     "pandas==2.3.0",
     "psutil==7.0.0",
     "pyarrow>=21.0.0",
@@ -24,8 +28,12 @@ dependencies = [
     "rich>=14.1.0",
     "questionary>=2.0.1",
     "rich-click>=1.8.9",
-    "tqdm>=4.67.1",
 ]
+
+[project.urls]
+Homepage = "https://github.com/ersilia-os/isaura"
+Repository = "https://github.com/ersilia-os/isaura"
+Issues = "https://github.com/ersilia-os/isaura/issues"
 
 [project.optional-dependencies]
 dev = [
@@ -37,7 +45,7 @@ dev = [
 isaura = "isaura.cli:cli"
 
 [tool.setuptools.package-data]
-isaura = ["assets/**", "configs/**"]
+isaura = ["assets/figlet.txt", "configs/**"]
 
 [tool.setuptools.packages.find]
 include = ["isaura*"]
