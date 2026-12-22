@@ -311,15 +311,6 @@ def cp(model, version, project_name, verbose):
   console.print(f"[green]✓[/green] [bold]{model}/{version}[/bold] copied: {', '.join(parts) if parts else 'nothing new'}")
 
 
-# @cli.command("move")
-# @apply_opts(opt_model, opt_version, opt_project_req)
-# def mv(model, version, project_name):
-#   """Move model outputs into the canonical isaura-public/private buckets (removes source)."""
-#   with IsauraMover(model_id=model, model_version=version, bucket=project_name) as m:
-#     m.move()
-#     logger.info(f"Move done for {model}/{version} from {project_name}")
-
-
 @cli.command("engine")
 @apply_opts(opt_start, opt_stop, opt_status)
 def engine(start, stop, status):

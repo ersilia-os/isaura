@@ -6,7 +6,7 @@ import pytest
 duckdb = pytest.importorskip("duckdb")
 pytest.importorskip("pyarrow")
 
-from isaura.query import chunked_query_batched, query, query_batched
+from isaura.query import query, query_batched
 
 
 @pytest.fixture
@@ -35,19 +35,6 @@ def test_query_batched_preserve_order(store):
   wanted = ["s299", "s0", "s150", "s7"]
   out = query(duckdb.connect(), "input", wanted, paths, tmpdir=tmp, preserve_order=True)
   assert list(out["input"]) == wanted
-
-
-@pytest.mark.parametrize("preserve_order", [False, True])
-def test_chunked_query_batched(store, preserve_order):
-  paths, tmp = store
-  wanted = [f"s{i}" for i in range(0, 300, 7)]
-  out = pd.concat(
-    chunked_query_batched(
-      duckdb.connect(), "input", wanted, paths, slice_size=5, batch_size=3, tmpdir=tmp, preserve_order=preserve_order
-    )
-  )
-  got = list(out["input"])
-  assert got == wanted if preserve_order else sorted(got) == sorted(wanted)
 
 
 def test_connection_reusable_after_early_stop(store):
@@ -79,5 +66,3 @@ def test_cleanup_failure_does_not_mask_query_error(store, monkeypatch):
   monkeypatch.setattr("isaura.query._arrow_reader", boom)
   with pytest.raises(RuntimeError, match="real query error"):
     list(query_batched(Conn(), "input", ["s1"], paths, tmpdir=tmp))
-  with pytest.raises(RuntimeError, match="real query error"):
-    list(chunked_query_batched(Conn(), "input", ["s1"], paths, tmpdir=tmp))

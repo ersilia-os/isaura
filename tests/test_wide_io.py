@@ -464,7 +464,7 @@ def test_inspect_load_index_falls_back_to_sqlite(tmp_path, monkeypatch):
   assert set(out.keys()) == {f"s{i}" for i in range(150)}
   insp.get_json = lambda *a, **k: {"X": [1, 1]}  # JSON present -> use it, don't touch sqlite
   assert insp.load_index("bucket", "model", "v1") == {"X": [1, 1]}
-  insp_cloud = IsauraInspect(cloud=True)  # cloud + non-heavy + non-force -> lightweight empty
+  insp_cloud = IsauraInspect(cloud=True)  # cloud + non-force -> lightweight empty
   assert insp_cloud.load_index("bucket", "model", "v1") == {}
 
 

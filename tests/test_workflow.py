@@ -135,7 +135,6 @@ def test_8_stats_writes_model_sizes(monkeypatch, tmp_path):
   class FakeInspect:
     def __init__(self, *args, **kwargs):
       self.cloud = kwargs.get("cloud", False)
-      self.heavy_index = kwargs.get("heavy_index", False)
 
     def buckets(self):
       return ["isaura-test"]

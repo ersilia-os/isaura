@@ -12,7 +12,6 @@ import weakref
 
 from isaura.const import (
   ACCESS_FILE, INDEX_FILE, STORE_DIRECTORY,
-  DEFAULT_BUCKET_NAME, DEFAULT_PRIVATE_BUCKET_NAME,
 )
 from isaura.logging import logger
 
@@ -221,23 +220,3 @@ def get_acc_key(base):
   """Return the MinIO key for a model's access metadata file."""
   return get_keys(ACCESS_FILE, base)
 
-
-def get_desc(pref, wanted):
-  """Return a human-readable description string for a batch fetch operation."""
-  return f"Fetching hive partitions {pref} ({len(wanted)} inputs)"
-
-
-def split_csv(df):
-  """Split a DataFrame by bucket column and write each subset to a separate CSV file.
-
-  Returns:
-      List of paths to the written CSV files.
-  """
-  paths = []
-  output_dir = make_temp("isaura_push_")
-  for bucket in [DEFAULT_BUCKET_NAME, DEFAULT_PRIVATE_BUCKET_NAME]:
-    if bucket in df["bucket"].unique():
-      path = os.path.join(output_dir, f"{bucket.replace('-', '_')}.csv")
-      df[df["bucket"] == bucket].to_csv(path, index=False)
-      paths.append(str(path))
-  return paths

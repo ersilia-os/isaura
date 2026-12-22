@@ -62,35 +62,6 @@ def _chunk_idx_of(key):
     return None
 
 
-def _yield_filtered_chunks(filtered, header, batch_size, wanted_set, progress_cb):
-  """Slice a filtered PyArrow Table into DataFrames and track resolved molecules.
-
-  Yields each slice as a DataFrame and removes matched molecules from
-  wanted_set so the caller knows which inputs are still outstanding.
-
-  Args:
-      filtered: PyArrow Table already filtered to matching rows.
-      header: Column name identifying each molecule (e.g. "input").
-      batch_size: Maximum rows per yielded DataFrame.
-      wanted_set: Mutable set of molecule strings still to be found. Modified in place.
-      progress_cb: Optional callable receiving the row count of each batch.
-
-  Yields:
-      Tuple of (DataFrame, n_newly_resolved).
-  """
-  remaining_delta = 0
-  for start in range(0, filtered.num_rows, batch_size):
-    chunk = filtered.slice(start, batch_size).to_pandas(split_blocks=True, self_destruct=True)
-    matched = set(chunk[header].astype(str).str.strip())
-    n = len(matched & wanted_set)
-    wanted_set -= matched
-    remaining_delta += n
-    if progress_cb:
-      progress_cb(len(chunk))
-    yield chunk, n
-    del chunk
-
-
 def stream_parquet_filtered(
   store,
   bucket,

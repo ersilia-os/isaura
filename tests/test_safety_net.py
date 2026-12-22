@@ -636,9 +636,8 @@ def test_c16_inspect_and_stats_keep_v1_and_v10_apart(project):
   write(NARROW, v, b, narrow_rows(range(3)))
   write(NARROW, v + "0", b, narrow_rows(range(3, 9)))  # "v…0" starts with "v…"
   insp = IsauraInspect(model_id=NARROW, model_version=v, project_name=b)
-  own = [k for k, _ in insp.find_chunk_keys(b, NARROW, v)]
-  assert own and all(k.startswith(f"{NARROW}/{v}/") for k in own)
-  assert insp.find_any_chunk_key(b, NARROW, v).startswith(f"{NARROW}/{v}/")
+  own = chunk_keys(project["store"], b, NARROW, v)
+  assert own and not set(own) & set(chunk_keys(project["store"], b, NARROW, v + "0"))
   assert [m["chunks"] for m in insp.inspect_models(b)] == [len(own)]
   _, _, chunks, _ = IsauraStat(project_name=b)._collect_objects(b, NARROW, v)
   assert sorted(k for k, _ in chunks) == sorted(own)

@@ -53,10 +53,8 @@ from isaura.helpers import (
   make_temp,
   query,
   query_batched,
-  split_csv,
   stream_parquet_filtered,
   stream_parquet_filtered_ordered,
-  track_write_progress,
   write_access_file,
 )
 from isaura.const import (
@@ -74,7 +72,6 @@ from isaura.const import (
   WIDE_READ_BATCH_ROWS_MIN,
   WIDE_READ_BATCH_ROWS_MAX,
 )
-from isaura.query import chunked_query_batched
 
 
 class IsauraChecker(AbstractContextManager):
@@ -269,13 +266,6 @@ class IsauraWriter:
     write_access_file(existed, inputs, self.access, self.metadata_path)
     self.store.upload_file(self.metadata_path, self.bucket, f"{self.base_prefix}/{ACCESS_FILE}")
     logger.debug(f"{ACCESS_FILE} -> minio://{self.bucket}/{self.base_prefix}/{ACCESS_FILE}")
-
-  def _set_schema(self, row):
-    """Infer and store column schema from the first row seen."""
-    if self.schema_cols is None:
-      self.schema_cols = list(row.keys())
-      logger.debug(f"writer schema: {self.schema_cols[:10]}")
-      self._apply_column_types()
 
   def _flush_if_needed(self):
     """Flush the in-memory buffer to MinIO if it has reached max_rows."""
@@ -1120,19 +1110,6 @@ class IsauraCopy(_BaseTransfer):
     return self._copy(meta)
 
 
-class IsauraMover(_BaseTransfer):
-  """Moves a model's data between buckets by copying then deleting the source."""
-
-  def move(self):
-    """Copy data to the destination buckets, then delete all source objects."""
-    t0 = time.time()
-    logger.info(f"[move] starting model={self.model_id} v={self.model_version} bucket={self.bucket}")
-    _, meta = self._load_metadata()
-    self._copy(meta)
-    n = self._delete()
-    logger.success(f"[move] done wiped={n} elapsed={time.time() - t0:.1f}s")
-
-
 class IsauraMolRemover:
   """Removes specific molecules from a model's stored data in a bucket.
 
@@ -1605,7 +1582,6 @@ class IsauraInspect:
       endpoint: Custom MinIO endpoint. Ignored if cloud=True.
       parquet_block_size: Block size for _S3RangeFile when reading Parquet metadata.
       max_small_json_bytes: Size limit for JSON files fetched inline (larger files are skipped).
-      heavy_index: If True, loads the full JSON index even in cloud mode.
   """
 
   def __init__(
@@ -1618,14 +1594,12 @@ class IsauraInspect:
     endpoint=None,
     parquet_block_size=262144,
     max_small_json_bytes=20000000,
-    heavy_index=False,
   ):
     self.model_id, self.model_version = (model_id, model_version)
     self.cloud, self.project_name, self.access = (cloud, project_name, access)
     self.endpoint = MINIO_ENDPOINT_CLOUD if cloud else endpoint
     self.parquet_block_size = int(parquet_block_size)
     self.max_small_json_bytes = int(max_small_json_bytes)
-    self.heavy_index = bool(heavy_index)
     self._cache = {}
     self._rowcount_cache = {}
 
@@ -1664,13 +1638,6 @@ class IsauraInspect:
     for page in p.paginate(Bucket=bucket, Prefix=prefix, Delimiter="/"):
       for cp in page.get("CommonPrefixes", []):
         yield cp["Prefix"]
-
-  def list_objects(self, bucket, prefix=""):
-    """Yield all object keys under prefix (paginated, recursive)."""
-    p = self._paginator(bucket)
-    for page in p.paginate(Bucket=bucket, Prefix=prefix):
-      for obj in page.get("Contents", []):
-        yield obj["Key"]
 
   def iter_object_meta(self, bucket, prefix=""):
     """Yield metadata dicts (Key, Size, LastModified, ETag, StorageClass) for all objects under prefix."""
@@ -1736,9 +1703,9 @@ class IsauraInspect:
   def load_index(self, bucket, model_id, model_version, force=False):
     """Return a {key: True}-style membership map for a model. Prefers the legacy JSON index;
     for new-style wide models (no JSON) falls back to keys from index.sqlite. Returns {} in
-    cloud mode unless heavy_index/force (keeps cloud inspects lightweight)."""
+    cloud mode unless force (keeps cloud inspects lightweight)."""
     base = get_base(model_id, model_version)
-    if not (force or self.heavy_index or not self.cloud):
+    if self.cloud and not force:
       return {}
     j = self.get_json(bucket, get_idx_key(base), max_bytes=10**18)
     if j:
@@ -1747,11 +1714,6 @@ class IsauraInspect:
     if rebuilt is not None:
       rebuilt.close()
     return {k: True for k in keys} if keys else {}
-
-  def load_metadata(self, bucket, model_id, model_version):
-    """Load the access metadata file for a model. Returns None if absent."""
-    base = get_base(model_id, model_version)
-    return self.get_json(bucket, f"{base}/{ACCESS_FILE}")
 
   def _indices_union(self, force=False):
     union, owner = ({}, {})
@@ -1779,14 +1741,6 @@ class IsauraInspect:
         todo -= hits
     return found
 
-  def list_available(self, output_csv=None):
-    """Return a DataFrame of all stored inputs with a single column: input."""
-    _, owner = self._indices_union(force=self.cloud)
-    df = pd.DataFrame([{"input": smi} for smi in owner])
-    if output_csv:
-      df.to_csv(output_csv, index=False)
-    return df
-
   def inspect_inputs(self, input_csv, output_csv=None):
     """Check which inputs from input_csv are available in the store.
 
@@ -1801,14 +1755,6 @@ class IsauraInspect:
     if output_csv:
       df.to_csv(output_csv, index=False)
     return df
-
-  def find_chunk_keys(self, bucket, model_id, model_version):
-    """Yield (key, size_bytes) for every Parquet chunk file for this model."""
-    pref = get_pref(model_id, model_version) + "/"  # C16: "/" so v1 does not match v10
-    for obj in self.iter_object_meta(bucket, pref):
-      k = obj.get("Key") or ""
-      if "/chunk_" in k and k.endswith(".parquet"):
-        yield (k, int(obj.get("Size") or 0))
 
   def parquet_num_rows(self, bucket, parquet_key, size=None):
     """Read the row count from a Parquet file's footer without downloading the full file.
@@ -1843,37 +1789,13 @@ class IsauraInspect:
     except Exception:
       return None
 
-  def entries_from_chunks(self, bucket, model_id, model_version):
-    """Return (total_row_count, chunk_count) for a model.
-
-    Tries catalog.json first for a fast answer. Falls back to reading row
-    counts from each Parquet footer in parallel if catalog.json is absent.
-    """
-    # try catalog.json first
-    base = get_base(model_id, model_version)
-    cat = self.get_json(bucket, f"{base}/{CATALOG_FILE}")
-    if cat and "entries" in cat:
-      return (int(cat["entries"]), int(cat.get("chunks", 0)))
-    # fallback: read parquet footers
-    chunks = list(self.find_chunk_keys(bucket, model_id, model_version))
-    if not chunks:
-      return (0, 0)
-    with ThreadPoolExecutor(max_workers=min(8, len(chunks))) as pool:
-      futs = {pool.submit(self.parquet_num_rows, bucket, k, sz): k for k, sz in chunks}
-      total = 0
-      for fut in as_completed(futs):
-        n = fut.result()
-        if n is not None:
-          total += int(n)
-    return (total, len(chunks))
-
   def inspect_models(self, bucket, prefix_filter=""):
     """Return a list of model info dicts for all models in the bucket.
 
-    In cloud mode without heavy_index, uses the fast listing path
-    (_inspect_models_from_listing). Otherwise loads the full JSON index.
+    In cloud mode uses the fast listing path (_inspect_models_from_listing);
+    locally it lists each model's chunk files.
     """
-    if self.cloud and (not self.heavy_index):
+    if self.cloud:
       return self._inspect_models_from_listing(bucket, prefix_filter)
     out = []
     for mid, mv in self.iter_models(bucket, prefix_filter=prefix_filter):
@@ -1968,14 +1890,6 @@ class IsauraInspect:
       })
     return out
 
-  def find_any_chunk_key(self, bucket, model_id, model_version):
-    """Return the key of the first Parquet chunk found for a model, or None."""
-    pref = get_pref(model_id, model_version) + "/"
-    for k in self.list_objects(bucket, pref):
-      if "/chunk_" in k and k.endswith(".parquet"):
-        return k
-    return None
-
   def parquet_columns(self, bucket, parquet_key):
     """Return the column names of a Parquet file by reading its footer via range request."""
     if not parquet_key or pq is None:
@@ -1996,10 +1910,6 @@ class IsauraInspect:
       return cols
     except Exception:
       return None
-
-  def duckdb_columns(self, bucket, parquet_key):
-    return self.parquet_columns(bucket, parquet_key)
-
 
 class IsauraStat:
   """Computes storage statistics across all models in one or more buckets.
@@ -2053,7 +1963,7 @@ class IsauraStat:
 
   def _use_chunks(self):
     """Return True if the fast cloud path (chunk-based counting) should be used."""
-    return self.insp.cloud and (not self.insp.heavy_index)
+    return self.insp.cloud
 
   def _collect_objects(self, bucket, model_id, model_version):
     """List all objects for a model and return (total_bytes, total_gb, chunks, first_chunk_key)."""

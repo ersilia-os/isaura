@@ -203,46 +203,6 @@ class ReadProgress:
       )
 
 
-def track_write_progress(rows, total=None, description="Writing rows", console=None):
-  """Wrap an iterable of rows with a Rich progress bar and yield each row through.
-
-  Args:
-      rows: Iterable of rows to pass through.
-      total: Total row count for a determinate bar. Uses a spinner if None.
-      description: Label shown next to the progress bar.
-      console: Rich Console to render to.
-
-  Yields:
-      Each row from the input iterable unchanged.
-  """
-  if total is None:
-    progress = Progress(
-      SpinnerColumn(), TextColumn("[progress.description]{task.description}"),
-      TextColumn("{task.completed} rows"), TimeElapsedColumn(),
-      console=console, transient=True,
-    )
-  else:
-    progress = Progress(
-      SpinnerColumn(), TextColumn("[progress.description]{task.description}"),
-      BarColumn(), TextColumn("{task.completed}/{task.total}"),
-      TimeElapsedColumn(), TimeRemainingColumn(),
-      console=console, transient=True,
-    )
-  with progress:
-    task_id = progress.add_task(description, total=total)
-    for row in rows:
-      yield row
-      progress.advance(task_id, 1)
-
-
-def spinner(message, fn, *args, **kwargs):
-  """Run fn(*args, **kwargs) while displaying a Rich spinner with message. Returns the result."""
-  c = Console()
-  with c.status(message, spinner="dots"):
-    result = fn(*args, **kwargs)
-  return result
-
-
 def make_table(title, cols, rows):
   """Build a Rich Table from a list of column specs and row dicts.
 

@@ -37,14 +37,11 @@ from isaura.helpers import (
   get_acc_key,
   get_base,
   get_coll,
-  get_idx_key,
   output_dimension_from_metadata,
-  get_pref,
   hive_prefix,
   list_parquet_keys,
   make_temp,
   post_apprx,
-  query,
   query_batched,
   bind_temp_dirs,
   release_temp_dirs,
@@ -469,10 +466,6 @@ class BloomIndex:
     sbf = self.sbf
     b = self.bucket
     return {v: [v in sbf, b] for v in vs}
-
-  def rc(self, v):
-    """Return the (row, chunk) coordinates for v from the JSON index, or None if absent."""
-    return self.index.get(v) if self.index is not None else None
 
   def register(self, v, rc=None):
     """Add v to the Bloom filter and optionally record its (row, chunk) coordinates.
@@ -907,13 +900,10 @@ def scan_chunk_locations(store, bucket, base, tmpdir, key_cols=_INPUT_C, only=No
 class ChunkState:
   """Manages chunked Parquet writes to MinIO for a single model.
 
-  Rows are written into sequentially numbered chunk files
-  (chunk_1.parquet, chunk_2.parquet, ...) stored under a Hive-style prefix
-  on MinIO. The last chunk file stays "open" (accepting appends) until it
-  reaches max_rows, at which point a new chunk is started.
-
-  Each flush downloads the open chunk if it exists, appends the new rows,
-  and re-uploads it. Full chunks are uploaded once and never touched again.
+  Rows are written into chunk_<n>.parquet files under a Hive-style prefix on
+  MinIO, each n above every stored chunk (P8). A chunk is uploaded once and never
+  appended to (K4): narrow models write at most max_rows per chunk, wide models
+  cut chunks by size.
 
   Args:
       store: MinioStore used for uploads and downloads.
@@ -962,14 +952,6 @@ class ChunkState:
     self._pending = []
     self._pending_rows = 0
     self._pending_schema = None
-
-  def _rows_to_frame(self, rows, schema_cols):
-    """Convert a list of row dicts to a DataFrame with exactly schema_cols columns."""
-    df = pd.DataFrame.from_records(rows)
-    for col in schema_cols:
-      if col not in df.columns:
-        df[col] = None
-    return df[schema_cols]
 
   def _normalize_scalar(self, value):
     """Return None for NaN/None values, otherwise return the value unchanged."""
@@ -1041,33 +1023,15 @@ class ChunkState:
       frame = df.iloc[start : start + self.write_batch_rows]
       yield self._frame_to_table(frame, schema_cols)
 
-  def _rows_in_remote(self, key):
-    """Download a remote Parquet file and return its row count. Returns 0 on failure."""
-    local = os.path.join(self.tmpdir, f"inspect_{uuid.uuid4().hex}.parquet")
-    try:
-      self.store.download_file(self.bucket, key, local)
-      try:
-        return pq.ParquetFile(local).metadata.num_rows
-      except:
-        return len(pd.read_parquet(local))
-    except:
-      return 0
-    finally:
-      try:
-        os.remove(local)
-      except:
-        pass
-
   def ensure(self):
     """Initialise chunk state by inspecting existing chunks on MinIO.
 
-    Sets self.state["data"] with the next chunk index to write, whether
-    there is currently an open (not-yet-full) chunk, and its row count.
-    Must be called before any flush.
+    Sets self.state["data"]["next"], the next chunk index to write (above every
+    stored chunk, so a write never overwrites one). Called before every narrow flush.
     """
     keys = self._list_chunks()
     last = self._chunk_idx(keys[-1]) if keys else 0
-    self.state["data"] = {"next": new_chunk_idx(last), "open": None, "rows": 0}
+    self.state["data"] = {"next": new_chunk_idx(last)}
     logger.debug(f"chunk next: {self.state['data']['next']}")
 
   def _list_chunks(self):
@@ -1089,100 +1053,60 @@ class ChunkState:
     except:
       return 1
 
-  def _write_chunk(self, rows, schema_cols, idx, mode="new", existing_local=None):
-    """Write a list of row dicts to chunk_{idx}.parquet and upload to MinIO.
-
-    Args:
-        rows: Row dicts to write.
-        schema_cols: Column order for the Parquet schema.
-        idx: Chunk index (determines the filename).
-        mode: "new" to create a fresh file, "append" to merge into existing_local.
-        existing_local: Path to the already-downloaded open chunk (append mode only).
+  def _write_chunk(self, rows, schema_cols, idx):
+    """Write a list of row dicts to a new chunk_{idx}.parquet and upload it to MinIO.
 
     Returns:
         The MinIO object key of the written chunk.
     """
     os_key = f"{hive_prefix(self.base)}/chunk_{idx}.parquet"
-    local = existing_local or os.path.join(self.tmpdir, f"chunk_{uuid.uuid4().hex}.parquet")
+    local = os.path.join(self.tmpdir, f"chunk_{uuid.uuid4().hex}.parquet")
     ctor_kw, wt_kw = self.pq_ctor_kw, self.pq_wt_kw
-    if mode == "append" and existing_local:
-      tmp = local + ".merged"
-      old_pf = pq.ParquetFile(existing_local)
-      schema = old_pf.schema_arrow
-      with pq.ParquetWriter(tmp, schema, **ctor_kw) as writer:
-        for batch in old_pf.iter_batches(batch_size=self.write_batch_rows):
-          writer.write_batch(batch)
-        for table in self._iter_tables(rows, schema_cols):
-          writer.write_table(table.cast(schema), **wt_kw)
-      os.replace(tmp, local)
-    else:
-      tmp = local + ".tmp"
-      writer = None
-      try:
-        for table in self._iter_tables(rows, schema_cols):
-          if writer is None:
-            writer = pq.ParquetWriter(tmp, table.schema, **ctor_kw)
-          writer.write_table(table, **wt_kw)
-      finally:
-        if writer is not None:
-          writer.close()
-      os.replace(tmp, local)
+    tmp = local + ".tmp"
+    writer = None
+    try:
+      for table in self._iter_tables(rows, schema_cols):
+        if writer is None:
+          writer = pq.ParquetWriter(tmp, table.schema, **ctor_kw)
+        writer.write_table(table, **wt_kw)
+    finally:
+      if writer is not None:
+        writer.close()
+    os.replace(tmp, local)
     self.store.upload_file(local, self.bucket, os_key)
     self.uploaded_rows += len(rows)
-    if not existing_local:
-      try:
-        os.remove(local)
-      except:
-        pass
+    try:
+      os.remove(local)
+    except:
+      pass
     return os_key
 
-  def _write_chunk_df(self, df, schema_cols, idx, mode="new", existing_local=None):
-    """Write a DataFrame to chunk_{idx}.parquet and upload to MinIO.
-
-    Same as _write_chunk but accepts a DataFrame instead of a list of row dicts.
-
-    Args:
-        df: DataFrame to write.
-        schema_cols: Column order for the Parquet schema.
-        idx: Chunk index (determines the filename).
-        mode: "new" to create a fresh file, "append" to merge into existing_local.
-        existing_local: Path to the already-downloaded open chunk (append mode only).
+  def _write_chunk_df(self, df, schema_cols, idx):
+    """Write a DataFrame to a new chunk_{idx}.parquet and upload it to MinIO.
 
     Returns:
         The MinIO object key of the written chunk.
     """
     os_key = f"{hive_prefix(self.base)}/chunk_{idx}.parquet"
-    local = existing_local or os.path.join(self.tmpdir, f"chunk_{uuid.uuid4().hex}.parquet")
+    local = os.path.join(self.tmpdir, f"chunk_{uuid.uuid4().hex}.parquet")
     ctor_kw, wt_kw = self.pq_ctor_kw, self.pq_wt_kw
-    if mode == "append" and existing_local:
-      tmp = local + ".merged"
-      old_pf = pq.ParquetFile(existing_local)
-      schema = old_pf.schema_arrow
-      with pq.ParquetWriter(tmp, schema, **ctor_kw) as writer:
-        for batch in old_pf.iter_batches(batch_size=self.write_batch_rows):
-          writer.write_batch(batch)
-        for table in self._iter_tables_df(df, schema_cols):
-          writer.write_table(table.cast(schema), **wt_kw)
-      os.replace(tmp, local)
-    else:
-      tmp = local + ".tmp"
-      writer = None
-      try:
-        for table in self._iter_tables_df(df, schema_cols):
-          if writer is None:
-            writer = pq.ParquetWriter(tmp, table.schema, **ctor_kw)
-          writer.write_table(table, **wt_kw)
-      finally:
-        if writer is not None:
-          writer.close()
-      os.replace(tmp, local)
+    tmp = local + ".tmp"
+    writer = None
+    try:
+      for table in self._iter_tables_df(df, schema_cols):
+        if writer is None:
+          writer = pq.ParquetWriter(tmp, table.schema, **ctor_kw)
+        writer.write_table(table, **wt_kw)
+    finally:
+      if writer is not None:
+        writer.close()
+    os.replace(tmp, local)
     self.store.upload_file(local, self.bucket, os_key)
     self.uploaded_rows += len(df)
-    if not existing_local:
-      try:
-        os.remove(local)
-      except:
-        pass
+    try:
+      os.remove(local)
+    except:
+      pass
     return os_key
 
   def _ensure_once(self):
@@ -1331,9 +1255,8 @@ class ChunkState:
   def flush(self, rows, schema_cols):
     """Write a list of row dicts to MinIO as one or more Parquet chunk files.
 
-    Appends to the currently open chunk if space remains, then opens new
-    chunks as needed until all rows are written. Each completed chunk is
-    uploaded to MinIO immediately.
+    Narrow models: new chunks of at most max_rows each, never appended to (K4).
+    Wide models: rows go to the open writer, which cuts chunks by size.
 
     Args:
         rows: List of row dicts to write.
@@ -1351,42 +1274,11 @@ class ChunkState:
     remaining = len(rows)
     start = 0
     logger.debug(f"flush: chunk rows={remaining} cols={len(schema_cols or [])} limit={self.max_rows}")
-    if st["open"]:
-      tmp = os.path.join(self.tmpdir, f"open_{uuid.uuid4().hex}.parquet")
-      try:
-        self.store.download_file(self.bucket, st["open"], tmp)
-        space = self.max_rows - st["rows"]
-        take = min(space, remaining)
-        if take > 0:
-          part = rows[start : start + take]
-          self._write_chunk(part, schema_cols, st["next"], mode="append", existing_local=tmp)
-          st["rows"] += take
-          remaining -= take
-          start += take
-          logger.debug(f"flush: appended chunk idx={st['next']} +{take} -> {st['rows']}")
-        if st["rows"] >= self.max_rows:
-          st["next"] = new_chunk_idx(st["next"])
-          st["open"] = None
-          st["rows"] = 0
-          logger.debug(f"flush: closed chunk next={st['next']}")
-      finally:
-        try:
-          os.remove(tmp)
-        except:
-          pass
     while remaining > 0:
       take = min(self.max_rows, remaining)
-      part = rows[start : start + take]
-      os_key = self._write_chunk(part, schema_cols, st["next"], mode="new")
-      if take < self.max_rows:
-        st["open"] = os_key
-        st["rows"] = take
-        logger.debug(f"flush: new open chunk idx={st['next']} rows={take}")
-      else:
-        st["next"] = new_chunk_idx(st["next"])
-        st["open"] = None
-        st["rows"] = 0
-        logger.debug(f"flush: full chunk key={os_key} rows={take}")
+      os_key = self._write_chunk(rows[start : start + take], schema_cols, st["next"])
+      st["next"] = new_chunk_idx(st["next"])
+      logger.debug(f"flush: wrote chunk key={os_key} rows={take}")
       remaining -= take
       start += take
 
@@ -1411,39 +1303,11 @@ class ChunkState:
     remaining = len(df)
     start = 0
     logger.debug(f"flush_df: chunk rows={remaining} cols={len(schema_cols or [])} limit={self.max_rows}")
-    if st["open"]:
-      tmp = os.path.join(self.tmpdir, f"open_{uuid.uuid4().hex}.parquet")
-      try:
-        self.store.download_file(self.bucket, st["open"], tmp)
-        space = self.max_rows - st["rows"]
-        take = min(space, remaining)
-        if take > 0:
-          part = df.iloc[start : start + take]
-          self._write_chunk_df(part, schema_cols, st["next"], mode="append", existing_local=tmp)
-          st["rows"] += take
-          remaining -= take
-          start += take
-          logger.debug(f"flush_df: appended chunk idx={st['next']} +{take} -> {st['rows']}")
-        if st["rows"] >= self.max_rows:
-          st["next"] = new_chunk_idx(st["next"])
-          st["open"] = None
-          st["rows"] = 0
-      finally:
-        try:
-          os.remove(tmp)
-        except:
-          pass
     while remaining > 0:
       take = min(self.max_rows, remaining)
-      part = df.iloc[start : start + take]
-      os_key = self._write_chunk_df(part, schema_cols, st["next"], mode="new")
-      if take < self.max_rows:
-        st["open"] = os_key
-        st["rows"] = take
-      else:
-        st["next"] = new_chunk_idx(st["next"])
-        st["open"] = None
-        st["rows"] = 0
+      os_key = self._write_chunk_df(df.iloc[start : start + take], schema_cols, st["next"])
+      st["next"] = new_chunk_idx(st["next"])
+      logger.debug(f"flush_df: wrote chunk key={os_key} rows={take}")
       remaining -= take
       start += take
 
@@ -1683,11 +1547,10 @@ def upload_catalog_json(store, bucket, base_prefix, entries, chunks, tmpdir, out
 
 
 class _BaseTransfer:
-  """Base class for all isaura manager operations (read, write, copy, move, push, pull).
+  """Base class for the transfer operations (copy, push, pull, persist).
 
   Sets up the shared infrastructure each operation needs: a MinioStore, a
-  DuckDB connection, a BloomIndex for the target model, and two temporary
-  directories (one for general use, one for the SinkWriter). Implements
+  DuckDB connection and two temporary directories (one for general use, one for the SinkWriter). Implements
   context-manager protocol so resources are cleaned up with `with` blocks.
 
   Subclasses in manage.py implement specific operations by calling the
@@ -1703,7 +1566,6 @@ class _BaseTransfer:
     self.model_id = model_id
     self.model_version = model_version
     self.bucket = bucket
-    self.base = get_pref(model_id, model_version)
     self.tranches = get_base(model_id, model_version)
     self.collection = get_coll(self.model_id, self.model_version)
     self.store = MinioStore()
@@ -1712,13 +1574,6 @@ class _BaseTransfer:
     self.tmpdir_sinkw = make_temp("isaura_sinkw_")
     bind_temp_dirs(self, self.tmpdir, self.tmpdir_sinkw)
     self.duck = DuckDBMinio(endpoint=self.store.endpoint, access=self.store.access, secret=self.store.secret)
-    self.bi = BloomIndex(
-      self.store,
-      self.bucket,
-      self.tranches,
-      self.tmpdir,
-      bloom_filename=BLOOM_FILENAME,
-    )
     self._output_dimension = None
 
   def close(self):
@@ -1768,37 +1623,6 @@ class _BaseTransfer:
     except Exception as e:
       logger.error(f"{e}. Possible causes -> 1. No project 2. Incorrect model id or version")
 
-  def _load_index(self):
-    """Download and parse index.json for this model.
-
-    Returns:
-        Tuple of (index_dict, local_path).
-
-    Raises:
-        RuntimeError: If index.json is not found on MinIO.
-    """
-    key = get_idx_key(self.tranches)
-    local = os.path.join(self.tmpdir, "index_src.json")
-    if not self._download_if_exists(key, local):
-      raise RuntimeError("index.json not found")
-    with open(local, "r", encoding="utf-8") as f:
-      return (json.load(f), local)
-
-  def select_rows(self, wanted, input_col="input"):
-    """Return a DataFrame of all rows matching the wanted input values.
-
-    Queries all Parquet chunk files via DuckDB, preserving input order.
-
-    Args:
-        wanted: List of molecule SMILES (or other input values) to look up.
-        input_col: Column name to filter on (default "input").
-
-    Returns:
-        DataFrame of matching rows, ordered by wanted.
-    """
-    files = list_parquet_keys(self.store, self.bucket, self.tranches)
-    return query(self.duck.con, input_col, wanted, files, preserve_order=True)
-
   def select_rows_batched(self, wanted, input_col="input", batch_size=10000):
     """Yield DataFrames of matching rows in batches, switching strategy based on query size.
 
@@ -1840,46 +1664,6 @@ class _BaseTransfer:
       close = getattr(source, "close", None)
       if close is not None:
         close()
-
-  def _delete(self):
-    """Delete all objects for this model from the bucket. Returns the count deleted."""
-    return self.store.delete_prefix(self.bucket, self.tranches)
-
-  def _pull(self, df, index):
-    """Write a single DataFrame to the local bucket and register inputs with the NNS service.
-
-    Args:
-        df: DataFrame of model outputs with an "input" column.
-        index: Unused legacy parameter (kept for API compatibility).
-
-    Returns:
-        Tuple of (rows_added, 0).
-    """
-    t0 = time.time()
-    wt = _SinkWriter(
-      self.store,
-      self.bucket,
-      self.model_id,
-      self.model_version,
-      self.tmpdir,
-      max_rows=self._chunk_row_limit(),
-      output_dimension=self._get_output_dimension(),
-    )
-    tp, tu = (0, 0)
-    apprx_inputs = []
-    _tp = wt.add_rows(df)
-    if _tp != 0:
-      mol_col = next((c for c in _INPUT_C if c in df.columns), df.columns[0])
-      apprx_inputs.extend(df[mol_col].astype(str).tolist())
-    tp += _tp
-    if wt:
-      wt.finalize(schema_cols=list(df.keys()))
-    if apprx_inputs:
-      apprx_df = pd.DataFrame({"input": apprx_inputs})
-      post_apprx(apprx_df, self.collection)
-      del apprx_df
-    logger.debug(f"[pull] done rows={tp} elapsed={time.time() - t0:.1f}s rss={rss_mb():.0f}MB")
-    return (tp, tu)
 
   def _pull_batched(self, chunks, source_schema=None):
     """Write an iterable of DataFrames to the local bucket and register with the NNS service.

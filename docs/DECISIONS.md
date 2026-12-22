@@ -346,29 +346,54 @@ credential; `STORE_DIRECTORY` is the temp directory; `secrete`; `writter`; tranc
 
 ---
 
-## 6. Remove (dead code, verified by search over `isaura/` and `tests/`)
+## 6. Remove (dead code, verified by search over `isaura/`, `tests/`, `benchmarks/` and ersilia)
 
-- `IsauraMover`, `_BaseTransfer._delete` and the commented-out `move` command.
-- `IsauraReader._reorder`, `_reorder_batched` (and the test stub), `IsauraWriter._set_schema`,
-  `_load_index` (approximate only).
-- `_BaseTransfer.select_rows`, `_load_index`, `_pull`, `self.base`, and the unused `self.bi` (which
-  downloads the Bloom filter and index on every `persist` and `pull` for nothing).
-- `ChunkState` append path (`_rows_in_remote` and the `open` branches) and `_rows_to_frame`;
-  `BloomIndex.rc`; ~~`DuckDBMinio.close` and its `threads` argument~~ (removed with R7).
-- `IsauraInspect.load_metadata`, `list_available`, `entries_from_chunks`, `find_chunk_keys`,
-  `find_any_chunk_key`, `list_objects`, `duckdb_columns`, the `heavy_index` branch and unused
-  parameters; unused `IsauraStat` and `IsauraPull` parameters.
-- Unused CLI options (`opt_model_opt`, `opt_ins_input_file`, `opt_access`, `opt_yes_flag`,
-  `opt_force_flag` unless P7 restores it, `opt_cloud`, `opt_isaura_dir`, `opt_stats_outdir`), the
-  ignored `stats --isaura-dir`, and the "h5" mention in `read -o`.
-- `utils.get_desc`, `utils.split_csv`, `stream._yield_filtered_chunks`,
-  `progress.track_write_progress`, `progress.spinner`, `configure.LOCAL_DEFAULTS`,
-  `query.chunked_query_batched` (and its tests), ~~`PRAGMA enable_object_cache`~~ (removed with R7).
-- Constants `COLLECTION`, `IMMUTABLE_CHUNK_COLS_THRESHOLD`, `WIDE_READ_SLICE`; the NNS constants with S9.
-- Packaging: dependency `tqdm` (unused); add `numpy` and `click` (imported, not declared). Ship only
-  `figlet.txt`, `docker-compose.yml` and `minio.Dockerfile` (about 1.3 MB of images ship today);
-  remove `embedEtcd.yaml` and `user.yaml` with S9; add `license` and URLs to `pyproject.toml`.
-- `README.old.md`.
+*Decided: all go* (22 December 2026). Re-checked against the code after the WS2 fixes; ersilia uses
+none of it. "Dead" means nothing calls it; unless stated, removing it changes nothing for anyone.
+
+**A. Library code that never runs.** *Done.*
+- D1. `IsauraMover`, `_BaseTransfer._delete` and the commented-out `move` command.
+- D2. `IsauraWriter._set_schema`.
+- D3. `_BaseTransfer.select_rows` (the batched one stays), `_load_index`, `_pull`.
+- D4. `_BaseTransfer.bi` and `self.base`: every pull, persist and copy loaded the Bloom filter (and
+  `index.json`) of its bucket and never used it. Measured on eos8a4x with a local copy: setup 0.13 s →
+  0.05 s, about 55 MB less memory; a fresh `pull_full` is unchanged (126.7 s → 125.4 s).
+- D5. The narrow "append to the unfilled chunk" path (`if st["open"]` blocks, `mode="append"`,
+  `existing_local`, `_rows_in_remote`, `_rows_to_frame`): every flush reset the open chunk first, so it
+  never ran (K4). The chunk state keeps only `next`.
+- D6. `BloomIndex.rc()`. The dummy `[1,1]` coordinates stay (S11).
+- D7. `IsauraInspect.load_metadata`, `list_available`, `entries_from_chunks`, `duckdb_columns`,
+  `find_chunk_keys`, `find_any_chunk_key`, `list_objects`.
+- D8. The `heavy_index` option of `IsauraInspect` (never set).
+- D9. `utils.get_desc`, `utils.split_csv`, `stream._yield_filtered_chunks`,
+  `progress.track_write_progress`, `progress.spinner`.
+- D10. `query.chunked_query_batched` and its tests.
+
+**B. Command line.** *Decided: go.*
+- D11. Eight option definitions no command uses (`opt_model_opt`, `opt_ins_input_file`, `opt_access`,
+  `opt_yes_flag`, `opt_force_flag` (P7), `opt_cloud`, `opt_isaura_dir`, `opt_stats_outdir`).
+- D12. The hidden, ignored `stats --isaura-dir`. Only someone typing `-d` notices ("no such option").
+- D13. "csv/h5" in the `read -o` help: h5 was never supported.
+
+**C. Settings.** *Decided: go.*
+- D14. `ISAURA_COLLECTION`, `ISAURA_IMMUTABLE_CHUNK_COLS_THRESHOLD`, `ISAURA_WIDE_READ_SLICE` (nothing
+  reads them).
+
+**D. Packaging and repo files.** *Decided: go.*
+- D15. Dependency `tqdm` (unused). D16. Declare `numpy` and `click` (imported, not declared).
+- D17. Ship only `figlet.txt` and the configs; the PNGs (1.3 MB) stay in the repo for the README.
+- D18. Delete `isaura/assets/isaura.png` (referenced nowhere).
+- D19. `configs/embedEtcd.yaml` and `configs/user.yaml` (approximate-search server configs, only in
+  commented-out lines).
+- D20. Add `license` and project URLs to `pyproject.toml`.
+- D21. `README.old.md`.
+
+**Taken off the old list (no longer dead):** `IsauraReader._reorder` and `_reorder_batched` (every
+ordered read uses them since C3); `IsauraReader._load_index` (approximate search, kept by S9);
+`configure.LOCAL_DEFAULTS` (used since R2); `DuckDBMinio.close`, `threads` and the object cache (gone
+with R7). Stat and Inspect parameters nobody changes from the default are read, so they are
+simplification, not removal. **Later steps:** the NNS settings (S9), `IsauraChecker.register` (S6),
+the dummy coordinates and tranche names (S11).
 
 ---
 
