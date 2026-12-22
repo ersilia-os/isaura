@@ -1618,3 +1618,12 @@ def test_r7_wide_write_and_read_never_open_a_duckdb_connection(project, monkeypa
   write(model, v, b, rows(range(5)))
   assert list(read(model, v, b, [mol(i) for i in range(5)])["input"]) == [mol(i) for i in range(5)]
   assert opened == []
+
+
+# --- S10: names ersilia imports keep working -----------------------------------------------------
+def test_s10_ersilia_imports_still_work():
+  # Mirrors ersilia/store/isaura.py; isaura's own modules no longer go through isaura.helpers.
+  from isaura.helpers import logger
+  from isaura.manage import IsauraChecker, IsauraCopy, IsauraInspect, IsauraReader, IsauraWriter  # noqa: F401
+  from isaura.logging import logger as real_logger
+  assert logger is real_logger

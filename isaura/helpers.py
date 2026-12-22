@@ -1,3 +1,7 @@
+"""Re-exports for code outside isaura (ersilia imports `logger` from here).
+
+Isaura's own modules import from the module that defines each name (S10).
+"""
 from isaura.const import *  # noqa: F401,F403
 from isaura.logging import logger, console, Logger  # noqa: F401
 from isaura.utils import *  # noqa: F401,F403

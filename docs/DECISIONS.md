@@ -343,7 +343,7 @@ one per write session. Behaviour change: chunk files.
 SMILES to `127.0.0.1:8080` with no timeout, and ersilia can still pass `approximate=True`.
 Without the setting, nothing is posted and `approximate=True` raises a clear error.
 
-**S10. Imports.** *Decided: go.* `isaura.helpers.logger` stays (ersilia). `helpers.py` star-imports `const` and `utils` and re-exports from eight modules under
+**S10. Imports.** *Done.* `isaura.helpers.logger` stays (ersilia). `helpers.py` star-imports `const` and `utils` and re-exports from eight modules under
 `noqa`, which hides dead code from ruff. Internal modules import from the real module.
 
 **S11. Naming.** *Decided: go.* Names in the code only: the `tranches/` storage folder and the dummy

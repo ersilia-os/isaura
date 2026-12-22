@@ -5,7 +5,7 @@ import tempfile
 import pandas as pd
 import pytest
 from click.testing import CliRunner
-from isaura.helpers import DEFAULT_BUCKET_NAME as PUB
+from isaura.const import DEFAULT_BUCKET_NAME as PUB
 from pandas.testing import assert_frame_equal
 
 

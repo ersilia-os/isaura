@@ -8,7 +8,8 @@ pa = pytest.importorskip("pyarrow")
 
 from isaura.base import TrancheState, _BaseTransfer, LocationSink, build_location_index
 from isaura.const import MAX_ROWS, MAX_ROWS_PER_FILE
-from isaura.helpers import chunk_row_limit, stream_parquet_filtered_ordered
+from isaura.parquet import chunk_row_limit
+from isaura.stream import stream_parquet_filtered_ordered
 from isaura.manage import IsauraReader, IsauraWriter
 from isaura.stream import stream_parquet_filtered
 
@@ -587,7 +588,7 @@ def test_reader_read_streaming_mode_skips_duckdb(monkeypatch):
   monkeypatch.setattr("isaura.manage.BloomIndex", FakeBloom)
   monkeypatch.setattr("isaura.manage.STREAM_PARQUET_THRESHOLD", 1)
   monkeypatch.setattr(
-    "isaura.manage.query",
+    "isaura.manage.query_batched",
     lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("duckdb path should not run")),
   )
 
@@ -1716,7 +1717,7 @@ def test_p11_import_writes_nothing_and_the_cli_tightens_env(tmp_path):
 
 def test_c13_log_messages_keep_square_brackets():
   import io
-  from isaura.helpers import logger
+  from isaura.logging import logger
 
   con = logger.console
   old_file, old_width = con.file, con.width
