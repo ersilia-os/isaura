@@ -264,10 +264,17 @@ class MinioStore:
     try:
       self.client.head_bucket(Bucket=bucket)
     except Exception:
-      logger.error(
-        f"Project '{bucket}' does not exist. Run 'isaura info' to see available projects or "
-        f"'isaura create -pn {bucket} --access <public|private>' to create it."
-      )
+      if bucket in (pub_bucket, priv_bucket) and self.endpoint == MINIO_ENDPOINT:
+        # R5: the canonical local buckets come from `isaura engine --start`, not `isaura create`
+        logger.error(
+          f"The local bucket '{bucket}' does not exist. It is created when the local store starts: "
+          "run 'isaura engine --start', then try again."
+        )
+      else:
+        logger.error(
+          f"Project '{bucket}' does not exist. Run 'isaura info' to see available projects or "
+          f"'isaura create -pn {bucket} --access <public|private>' to create it."
+        )
       sys.exit(1)
 
   def download_file(self, bucket, key, local):

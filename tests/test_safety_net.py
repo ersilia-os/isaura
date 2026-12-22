@@ -1070,3 +1070,23 @@ def test_p5_destroy_project_without_an_answer_aborts(project):
   r = CliRunner().invoke(cli, ["destroy", "-pn", project["bucket"], "--yes"], input="")
   assert r.exit_code != 0
   assert _bucket_exists(project["store"], project["bucket"])
+
+
+# --- missing canonical local bucket points to `isaura engine --start` (R5) -------------------------
+
+
+def test_r5_missing_canonical_local_bucket_says_start_the_engine(s3, monkeypatch, capsys):
+  import isaura.base
+
+  monkeypatch.setattr(isaura.base, "pub_bucket", "fresh-machine-public")  # never created
+  with pytest.raises(SystemExit):
+    s3.require_bucket("fresh-machine-public")
+  out = " ".join(re.sub(r"\x1b\[[0-9;]*m", "", capsys.readouterr().out).split())
+  assert "isaura engine --start" in out and "isaura create" not in out
+
+
+def test_r5_missing_project_still_suggests_create(s3, capsys):
+  with pytest.raises(SystemExit):
+    s3.require_bucket("no-such-project-r5")
+  out = " ".join(re.sub(r"\x1b\[[0-9;]*m", "", capsys.readouterr().out).split())
+  assert "isaura create" in out

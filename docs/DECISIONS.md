@@ -246,7 +246,10 @@ local keys to the cloud endpoint ([base.py:198](../isaura/base.py#L198)). `pull`
 ([metadata.py:19](../isaura/metadata.py#L19)) and the NNS posts (`timeout=None`) can hang forever.
 
 **R5. `pull` needs the local bucket to exist** but `create` refuses canonical names, so on a fresh
-machine the README's `isaura pull -pn isaura-public` fails. *Proposed.* **Change:** create it.
+machine the README's `isaura pull -pn isaura-public` fails. *Done* (December 2026: decided not to
+create it silently, since `isaura engine --start` already creates both canonical buckets; a missing
+local `isaura-public`/`isaura-private` now gives an error that says to run `isaura engine --start`;
+tests `test_r5_*`).
 
 **R6. `delete_prefix` ignores per-object errors** reported by S3 and counts them as deleted.
 *Proposed.*
