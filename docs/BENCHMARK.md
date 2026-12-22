@@ -2,6 +2,36 @@
 
 How fast isaura is, how much memory it uses, and how much data it moves. The harness lives in [benchmarks/](../benchmarks/README.md); this page keeps the summary of each measured stage of the [optimisation plan](../ISAURA_OPTIMIZATION_PLAN.md).
 
+## Workstream 2: review and clean-up (22 December 2026)
+
+Measured at the end of workstream 2 (tag `ws2-done`; the CSV says `6e77aaf-dirty` because the last three workstream 2 commits were not yet committed when it ran). Same machine, libraries and MinIO image as the baseline. `pull_remote_full` was not run: it uses the real remote. Full numbers: [benchmarks/results/2026-12-22_2.4.4_ws2-cleanup.csv](../benchmarks/results/2026-12-22_2.4.4_ws2-cleanup.csv).
+
+| Case | Narrow: time | Narrow: peak RAM | Wide: time | Wide: peak RAM | Downloaded (narrow / wide) |
+|---|---|---|---|---|---|
+| `write_full` | 152 → 82 s (−46%) | 1.20 → 1.38 GB | 1,359 → 439 s (−68%) | 5.65 → 4.02 GB | 0 → 0 / 17 → 0 MB |
+| `write_20x1k` | 132 → 204 s (+55%) | 0.93 → 0.97 GB | 144 → 211 s (+47%) | 1.38 → 1.43 GB | 3,106 → 6,045 MB |
+| `read_1k` | 2.1 → 1.9 s | 1.21 → 1.31 GB | 37.9 → 35.0 s | 2.51 → 2.47 GB | 425 → 586 / 280 → 435 MB |
+| `read_10k` | 2.5 → 2.3 s | 1.26 → 1.31 GB | 44.7 → 41.0 s | 3.14 → 3.17 GB | same as `read_1k` |
+| `read_100k` | 7.3 → 7.1 s | 1.29 → 1.47 GB | 109 → 104 s | 7.02 → 6.97 GB | same as `read_1k` |
+| `read_full` | 89 → 86 s | 3.35 → 3.52 GB | 1,143 → 1,157 s | 43.6 → 43.6 GB | same as `read_1k` |
+| `read_full_csv` | fails → 99 s | 3.35 GB | fails → 1,192 s | 43.7 GB | same as `read_1k` |
+| `read_cloud_1k` | 5.3 → 5.0 s | 0.56 → 0.57 GB | 35.1 → 35.6 s | 2.50 → 2.47 GB | unchanged |
+| `read_cloud_10k` | 6.2 → 5.9 s | 0.72 → 0.72 GB | 40.5 → 41.1 s | 3.18 → 3.21 GB | unchanged |
+| `push` | 9.5 → 29.0 s | 0.31 → 0.48 GB | 8.2 → 27.2 s | 0.21 → 0.41 GB | 531 → 847 / 386 → 702 MB |
+| `pull_full` | 126 → 107 s (−15%) | 1.39 → 1.82 GB | 430 → 427 s | 2.47 → 2.91 GB | unchanged |
+
+### What changed
+
+1. **Full writes are 2–3 times faster.** One writer core with no extra copies of the data (S2, S3): the wide write went from 22.6 to 7.3 minutes, and its memory fell by 29%. The narrow write uses 15% more memory.
+2. **`isaura read -o` works again**, at the same speed and memory as a plain full read.
+3. **Small writes are slower because `index.sqlite` is now complete (K8, a bug fix).** Before, each write uploaded an index holding only its own molecules. Now each write downloads the stored index (161 MB after the full write), adds its rows and uploads it again: about 147 MB more each way per write, 20 times. Making this cheaper is workstream 3.
+4. **Push is slower because it is now correct (2.4.4 push fix).** The remote gets all 1,375,109 molecules instead of 1,000. The extra 19 s and 316 MB come from reading and uploading the complete index.
+5. **Every local read now downloads the complete index too** (+155–161 MB). Reads are still 2–8% faster, but narrow reads use 5–14% more memory. The small-file cache in workstream 4 targets this.
+6. **Pulls use 18–31% more memory**, probably from merging the pulled rows into the stored index (K8); not yet confirmed.
+7. **Reads from the remote copy are unchanged**, within ±5%: they read the production layout, which this workstream did not rewrite.
+
+Apart from the two bug fixes (3 and 4), no case is more than 5% slower. Memory rose by more than 5% in narrow reads, pulls and push; points 5 and 6 explain it.
+
 ## Baseline: isaura 2.4.3 (21 December 2026)
 
 Measured before any optimisation work, on commit `15d7246` (branch `perf/code-optimization`, same code as `main` at 2.4.3). Full numbers: [benchmarks/results/2026-12-21_2.4.3_baseline.csv](../benchmarks/results/2026-12-21_2.4.3_baseline.csv).
