@@ -369,7 +369,7 @@ none of it. "Dead" means nothing calls it; unless stated, removing it changes no
   `progress.track_write_progress`, `progress.spinner`.
 - D10. `query.chunked_query_batched` and its tests.
 
-**B. Command line.** *Decided: go.*
+**B. Command line.** *Done.*
 - D11. Eight option definitions no command uses (`opt_model_opt`, `opt_ins_input_file`, `opt_access`,
   `opt_yes_flag`, `opt_force_flag` (P7), `opt_cloud`, `opt_isaura_dir`, `opt_stats_outdir`).
 - D12. The hidden, ignored `stats --isaura-dir`. Only someone typing `-d` notices ("no such option").

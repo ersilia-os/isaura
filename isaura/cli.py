@@ -100,30 +100,14 @@ def cli():
 if "--help" in sys.argv or "-h" in sys.argv or len(sys.argv) == 1:
   show_figlet()
 opt_model = click.option("--model-id", "-m", "model", required=True, help="Ersilia model id (eosxxxx)")
-opt_model_opt = click.option("--model-id", "-m", "model", required=False, default=None, help="Ersilia model id (eosxxxx)")
 opt_version = click.option("--version", "-v", default="v1", show_default=True, help="Model version")
 opt_project = click.option(
   "--project-name", "-pn", required=False, default=None, help="Project (bucket) name"
 )
 opt_project_req = click.option("--project-name", "-pn", required=True, help="Project (bucket) name")
 opt_input_file = click.option("--input", "-i", "input_file", required=True, help="Path to input CSV")
-opt_ins_input_file = click.option("--input", "-i", "input_file", required=False, help="Path to input CSV")
 opt_output_file = click.option(
-  "--output", "-o", "output_file", required=False, default=None, help="Path to output file (csv/h5)"
-)
-opt_access = click.option(
-  "--access",
-  type=click.Choice(["both", "public", "private"]),
-  default=None,
-  required=True,
-  show_default=True,
-  help="Which buckets to search when project-name not provided",
-)
-opt_yes_flag = click.option("--yes", "-y", is_flag=True, help="Confirm deletion")
-opt_force_flag = click.option(
-  "--force",
-  is_flag=True,
-  help="Allow writes to default isaura-public or isaura-private buckets",
+  "--output", "-o", "output_file", required=False, default=None, help="Path to output CSV"
 )
 opt_approx = click.option(
   "--approximate",
@@ -132,21 +116,9 @@ opt_approx = click.option(
   default=False,
   help="Use Approximate Nearest Neighbor search for result retrieval. [red bold]Under development — may return incomplete or unexpected results.[/]",
 )
-opt_cloud = click.option("--remote", "-r", "cloud", is_flag=True, default=False, help="Use the remote store instead of local")
 opt_start = click.option("--start", "-s", is_flag=True, default=False, help="Start local services (MinIO)")
 opt_stop = click.option("--stop", is_flag=True, default=False, help="Stop local services")
 opt_status = click.option("--status", is_flag=True, default=False, help="Show status of local services")
-opt_isaura_dir = click.option(
-  "--isaura-dir",
-  "-d",
-  required=False,
-  default=".",
-  show_default=True,
-  help="Path to an isaura folder (used mainly to resolve output defaults).",
-)
-opt_stats_outdir = click.option(
-  "--output-dir", "-o", required=True, help="Folder where the stats JSON will be written."
-)
 
 
 @cli.command("configure")
@@ -585,9 +557,7 @@ def info(cloud):
 @click.option("--output-dir", "-o", required=True,
               help="Folder where the stats JSON file will be written. "
                    "The file is named isaura_stats_<timestamp>.json.")
-@click.option("--isaura-dir", "-d", required=False, default=".", hidden=True,
-              help="Path to an isaura folder (used mainly to resolve output defaults).")
-def cmd_stats(project_name, cloud, output_dir, isaura_dir):
+def cmd_stats(project_name, cloud, output_dir):
   """Generate a JSON inventory of all models stored in a project bucket."""
   from isaura.base import MinioStore
   if cloud:
