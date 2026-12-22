@@ -15,7 +15,7 @@ from rich.progress import (
 from isaura.errors import IsauraError
 from isaura.base import cloud_credentials, _BaseTransfer, BloomIndex, ChunkState, LocationSink, PendingKeys, molecule_keys, bucket_access, download_if_exists, build_location_index, drop_repeated_keys, scan_chunk_locations, read_complete_keys, MinioStore, DuckDBMinio, _S3RangeFile, upload_catalog_json, read_catalog, resolve_output_dimension, stored_columns, stored_schema
 from isaura.const import (
-  ACCESS_FILE, BLOOM_FILENAME, CATALOG_FILE, CHECKPOINT_EVERY, INDEX_FILE, STREAM_PARQUET_THRESHOLD,
+  ACCESS_FILE, BLOOM_FILENAME, CATALOG_FILE, INDEX_FILE, STREAM_PARQUET_THRESHOLD,
   DEFAULT_BUCKET_NAME as PUB, DEFAULT_PRIVATE_BUCKET_NAME as PRI, INPUT_C, MINIO_ENDPOINT_CLOUD,
   MIN_NNS_RESULT_SIZE, PUSH_WORKERS, WRITE_INPUT_CHUNK_ROWS,
 )
@@ -49,12 +49,10 @@ from isaura.const import (
 
 
 class IsauraChecker(AbstractContextManager):
-  """Lightweight context manager for checking and registering molecule inputs.
+  """Read-only check of which molecules a model already has stored (Bloom filter).
 
-  Wraps a BloomIndex to provide a clean interface for deduplication checks
-  without setting up a full writer. Useful when you only need to know whether
-  inputs are already stored before running an expensive model, or to register
-  new inputs incrementally without writing any data.
+  Useful before running an expensive model. It never adds molecules: only a
+  writer does, once their rows are stored (S6).
 
   Args:
       bucket: MinIO bucket to operate on.
@@ -62,7 +60,6 @@ class IsauraChecker(AbstractContextManager):
       model_version: Model version string.
       store: Optional pre-built MinioStore. Creates one from env vars if absent.
       bloom_filename: Object key suffix for the Bloom filter file.
-      checkpoint_every: Number of additions between automatic persist() calls.
   """
 
   def __init__(
@@ -72,18 +69,15 @@ class IsauraChecker(AbstractContextManager):
     model_version,
     store=None,
     bloom_filename=BLOOM_FILENAME,
-    checkpoint_every=CHECKPOINT_EVERY,
   ):
     self.bucket = bucket
     self.base_prefix = get_base(model_id, model_version)
     self.store = store or MinioStore()
     self.local_dir = make_temp("isaura_checker_")
     bind_temp_dirs(self, self.local_dir)
-    self.checkpoint_every = checkpoint_every
     self.bi = BloomIndex(
       self.store, self.bucket, self.base_prefix, self.local_dir, bloom_filename=bloom_filename
     )
-    self._added = 0
 
   def seen(self, v):
     """Return True if v has been previously stored (Bloom filter check)."""
@@ -93,22 +87,9 @@ class IsauraChecker(AbstractContextManager):
     """Check multiple values at once. Returns dict mapping each value to [bool_seen, bucket]."""
     return self.bi.seen_many(vs)
 
-  def register(self, v, rc=None):
-    """Add v to the Bloom filter and trigger a checkpoint persist if needed."""
-    self.bi.register(v, rc=rc)
-    self._added += 1
-    if self._added >= self.checkpoint_every:
-      self.bi.persist()
-      self._added = 0
-
   def close(self):
-    """Persist any pending Bloom filter additions and release temporary directories."""
-    try:
-      if self._added:
-        self.bi.persist()
-        self._added = 0
-    finally:
-      release_temp_dirs(self)
+    """Release temporary directories."""
+    release_temp_dirs(self)
 
   def __enter__(self):
     return self

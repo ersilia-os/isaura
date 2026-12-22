@@ -1627,3 +1627,14 @@ def test_s10_ersilia_imports_still_work():
   from isaura.manage import IsauraChecker, IsauraCopy, IsauraInspect, IsauraReader, IsauraWriter  # noqa: F401
   from isaura.logging import logger as real_logger
   assert logger is real_logger
+
+
+# --- S6: IsauraChecker only reads ------------------------------------------------------------------
+def test_s6_checker_answers_seen_and_cannot_register(project):
+  from isaura.manage import IsauraChecker
+  b, v = project["bucket"], project["version"]
+  write(NARROW, v, b, narrow_rows(range(3)))
+  with IsauraChecker(bucket=b, model_id=NARROW, model_version=v) as ck:
+    out = ck.seen_many([mol(0), mol(2), "NOT_STORED"])
+    assert {k: x[0] for k, x in out.items()} == {mol(0): True, mol(2): True, "NOT_STORED": False}
+    assert ck.seen(mol(1)) and not hasattr(ck, "register")

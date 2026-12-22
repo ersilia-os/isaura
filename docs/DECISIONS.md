@@ -328,7 +328,7 @@ disagree on sizes and types).
 **S5. One retry policy.** *Decided: go.* Three hand-written upload-retry loops sit on top of boto's own retries (up
 to 15 attempts).
 
-**S6. `IsauraChecker` becomes read-only.** *Decided: go.* Keep `seen_many` (K10); remove `register`, its checkpoint
+**S6. `IsauraChecker` becomes read-only.** *Done.* Keep `seen_many` (K10); remove `register`, its checkpoint
 counter and `close`, which can only create Bloom/data disagreement.
 
 **S7. Compaction.** *Decided: not now.* First count how many small chunks the models have, then
