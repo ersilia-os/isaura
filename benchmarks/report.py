@@ -114,8 +114,8 @@ def plain_ticks(ax, suffix="", prefix="", log=False):
     ax.yaxis.set_minor_formatter(NullFormatter())
 
   def f(v, _):
-    digits = 0 if v >= 10 or v == int(v) else max(1, -math.floor(math.log10(v)))
-    return f"{prefix}{v:,.{digits}f}{suffix}"
+    # 3 significant digits below 10, so close ticks (1.02, 1.04) stay distinct
+    return f"{prefix}{v:,.0f}{suffix}" if v >= 10 or v == int(v) else f"{prefix}{v:.3g}{suffix}"
 
   ax.yaxis.set_major_formatter(FuncFormatter(f))
 
@@ -203,7 +203,7 @@ def figure_cost(stylia, agg, stages, path):
     plain_ticks(ax, prefix="$", log=True)
     stylia.label(ax, xlabel="", ylabel="Estimated AWS cost per operation" if kind == KINDS[0] else "", title=f"{kind} model")
     if ax.get_legend_handles_labels()[0]:
-      ax.legend()
+      ax.legend(loc="center")  # costs sit at the top and bottom; the middle is empty
   stylia.save_figure(str(path))
 
 
