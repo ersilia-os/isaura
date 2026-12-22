@@ -338,10 +338,12 @@ one per write session. Behaviour change: chunk files.
 **S8.** *Decided: go, last.* **Split the two large modules** (`base.py` 1,797 lines, `manage.py` 2,341) as in the plan; keep
 `isaura.manage` importable with the old names (ersilia).
 
-**S9. Approximate search (NNS).** *Decided: optional, switched on by setting `ISAURA_NNS_ENDPOINT`*
+**S9. Approximate search (NNS).** *Done: optional, switched on by setting `ISAURA_NNS_ENDPOINT`*
 (an `isaura[nns]` extra would add no packages, so the code could not tell it is on). Disabled in the CLI, yet `pull` and `persist` still post every
 SMILES to `127.0.0.1:8080` with no timeout, and ersilia can still pass `approximate=True`.
-Without the setting, nothing is posted and `approximate=True` raises a clear error.
+Without the setting, nothing is posted and `approximate=True` raises a clear error. Only the new name
+counts: the old `NNS_ENDPOINT` was written into every `.env` by old `isaura configure`, so it is ignored
+and `configure` does not convert it. The insert post has a timeout.
 
 **S10. Imports.** *Done.* `isaura.helpers.logger` stays (ersilia). `helpers.py` star-imports `const` and `utils` and re-exports from eight modules under
 `noqa`, which hides dead code from ruff. Internal modules import from the real module.

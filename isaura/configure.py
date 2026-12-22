@@ -21,6 +21,7 @@ from isaura.const import (
     MINIO_PRIV_CLOUD_SK,
     ENV_FILE,
     new_name,
+    NO_OLD_NAME,
     read_env_file,
     write_private_file,
 )
@@ -59,7 +60,8 @@ def _mask(value: str) -> str:
 
 def _normalized(d: dict) -> dict:
     """Settings under their new ISAURA_ names; a new name wins over its old duplicate."""
-    out = {new_name(k): v for k, v in d.items() if new_name(k) != k}
+    # S9: an old NNS_ENDPOINT was a default, not a choice; converting it would switch approximate search on
+    out = {new_name(k): v for k, v in d.items() if new_name(k) != k and k not in NO_OLD_NAME}
     out.update({k: v for k, v in d.items() if new_name(k) == k})
     return out
 

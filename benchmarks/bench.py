@@ -224,7 +224,6 @@ def case_env(case):
     "MINIO_CLOUD_AK": BENCH_AK, "MINIO_CLOUD_SK": BENCH_SK,
     "MINIO_PRIV_CLOUD_AK": BENCH_AK, "MINIO_PRIV_CLOUD_SK": BENCH_SK,
     "DEFAULT_BUCKET_NAME": "isaura-public", "DEFAULT_PRIVATE_BUCKET_NAME": "isaura-private",
-    "NNS_ENDPOINT": "http://127.0.0.1:9",  # closed port: pull's NNS post fails fast
   }))
   if case.target == "remote":
     if case.op not in ("pull", "read_api", "read_stream", "read_csv"):

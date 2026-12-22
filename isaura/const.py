@@ -23,6 +23,7 @@ ENV_FILE = Path.home() / ".isaura" / ".env"
 PREFIX = "ISAURA_"
 RENAMED = {"STORE_DIRECTORY": "ISAURA_TEMP_DIR"}  # old name -> new name, when not PREFIX + old
 NO_SHELL_FALLBACK = {"BATCH", "TIMEOUT", "FLUSH_EVERY", "STORE_DIRECTORY"}  # too generic
+NO_OLD_NAME = {"NNS_ENDPOINT"}  # S9: old configure wrote it into every .env, so only the new name counts
 DEPRECATED_SHELL_NAMES = []  # old names read from the shell, for the warning below
 
 
@@ -53,6 +54,8 @@ def _raw(name):
   new = new_name(name)
   if os.environ.get(new, "") != "":
     return os.environ[new], new
+  if name in NO_OLD_NAME:
+    return (_FILE[new], new) if _FILE.get(new, "") != "" else (None, None)
   if name != new and name not in NO_SHELL_FALLBACK and os.environ.get(name, "") != "":
     DEPRECATED_SHELL_NAMES.append(name)
     return os.environ[name], name
@@ -133,7 +136,7 @@ RUN_COLUMNS_FILE = "model/framework/columns/run_columns.csv"  # layout: fixed (R
 MINIO_ENDPOINT = _str("MINIO_ENDPOINT", "http://127.0.0.1:9000")
 TIMEOUT = _int("TIMEOUT", 3600)
 MINIO_ENDPOINT_CLOUD = _str("MINIO_ENDPOINT_CLOUD")  # no built-in address: set by isaura configure --remote
-NNS_ENDPOINT_BASE = _str("NNS_ENDPOINT", "http://127.0.0.1:8080")
+NNS_ENDPOINT_BASE = _str("NNS_ENDPOINT")  # S9: approximate search is off unless ISAURA_NNS_ENDPOINT is set
 
 MINIO_LOCAL_AK = _str("MINIO_LOCAL_AK", "minioadmin123")
 MINIO_LOCAL_SK = _str("MINIO_LOCAL_SK", "minioadmin1234")

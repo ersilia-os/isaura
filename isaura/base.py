@@ -22,7 +22,7 @@ from isaura.parquet import (
 )
 from isaura.query import query_batched
 from isaura.stream import stream_parquet_filtered
-from isaura.nns import post_apprx
+from isaura.nns import nns_enabled, post_apprx
 from isaura.metadata import fetch_schema_from_github, output_dimension_from_metadata
 
 
@@ -1288,8 +1288,6 @@ class ChunkState:
       start += take
 
 
-
-
 class _SinkWriter:
   """High-level writer that deduplicates and buffers rows before writing to MinIO.
 
@@ -1677,7 +1675,8 @@ class _BaseTransfer:
       tp += added
       if added:
         added_inputs.extend(wt.last_added_inputs)
-        apprx_inputs.extend(chunk[mol_col].astype(str).tolist())
+        if nns_enabled():  # S9: otherwise keep no copy of every molecule
+          apprx_inputs.extend(chunk[mol_col].astype(str).tolist())
     # C11: tag pulled molecules with the local bucket's access so they can be persisted later.
     records = [{"input": i, "access": access} for i in added_inputs]
     with console.status("Storing to local MinIO...", spinner="dots"):
@@ -1786,7 +1785,7 @@ class _BaseTransfer:
     if w_pub:
       w_pub.finalize(access_records=tags["pub"], schema_cols=schema_cols)
     total = tp + tu
-    if total > 0:
+    if total > 0 and nns_enabled():
       try:
         apprx_df = pd.DataFrame({"input": all_wanted[:total]})
         post_apprx(apprx_df, self.collection)

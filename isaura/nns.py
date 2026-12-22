@@ -43,6 +43,19 @@ def _line_gen(df, chunksize=100000):
   log("finished streaming")
 
 
+def nns_enabled():
+  """S9: approximate search is on only when ISAURA_NNS_ENDPOINT is set."""
+  return bool(NNS_ENDPOINT_BASE)
+
+
+def require_nns():
+  if not nns_enabled():
+    raise IsauraError(
+      "Approximate search is off. Set ISAURA_NNS_ENDPOINT to the address of a running NNS service "
+      "to use it, or read with approximate=False."
+    )
+
+
 def build_index_status(collection):
   """Return the current index build status dict for a collection from the NNS service."""
   r = requests.get(f"{NNS_ENDPOINT_BASE}/build_index", params={"collection": collection}, timeout=BUILD_STATUS_TIMEOUT)
@@ -124,6 +137,8 @@ def post_apprx(df, collection, nlist=None):
   Returns:
       Response object from the /insert request, or None on failure.
   """
+  if not nns_enabled():
+    return None
   t0 = time.time()
   try:
     with requests.Session() as s:
@@ -133,7 +148,7 @@ def post_apprx(df, collection, nlist=None):
         params=_get_params(collection),
         data=_line_gen(df),
         headers=_get_header(),
-        timeout=None,
+        timeout=(BUILD_STATUS_TIMEOUT, TIMEOUT),  # S9: never wait forever on a silent server
       )
     dt = (time.time() - t0) * 1000
     logger.debug(f"done total_ms={dt:.0f}. Body: {resp.text[:1000]}")
@@ -168,6 +183,7 @@ def get_apprx(inputs, collection, fallback_search=None):
   Returns:
       List of nearest-neighbor SMILES strings (one per input), or [] on failure.
   """
+  require_nns()
   try:
     logger.info(f"Sending {len(inputs)} inputs for ANN search")
     ok, meta = ensure_index_ready(collection, max_wait_s=BUILD_MAX_WAIT)

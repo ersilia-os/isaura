@@ -98,5 +98,7 @@ longer be set:
 
 ## 🧷 Notes
 
-* 🔎 Approximate (ANN) search is available in the Python API but disabled in the CLI. It depends on
-  the NNS service (`ISAURA_NNS_ENDPOINT`, default `http://127.0.0.1:8080`) running and an index being built.
+* 🔎 Approximate (ANN) search is off unless `ISAURA_NNS_ENDPOINT` is set to a running NNS service; it is
+  available in the Python API only, not the CLI. When it is off, pull and copy send nothing anywhere, and
+  reading with `approximate=True` stops with an error. The old name `NNS_ENDPOINT` is ignored, because
+  `isaura configure` used to write it into every settings file by default.

@@ -29,7 +29,7 @@ from isaura.parquet import (
 )
 from isaura.query import query_batched
 from isaura.stream import stream_parquet_filtered, stream_parquet_filtered_ordered
-from isaura.nns import get_apprx, group_inputs
+from isaura.nns import get_apprx, group_inputs, require_nns
 from isaura.metadata import fetch_schema_from_github, write_access_file
 from isaura.progress import ReadProgress, StreamingCsvSink
 from isaura.const import (
@@ -506,6 +506,7 @@ class IsauraReader:
     t0 = time.time()
     wanted, header = self._wanted(df=df)
     if self.approximate:
+      require_nns()  # S9: fail before downloading the index
       logger.debug(f"[read:prepare] approximate mode — loading index for collection={self.collection}")
       index = self._load_index()
       if index and len(index) < MIN_NNS_RESULT_SIZE:

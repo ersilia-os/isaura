@@ -1638,3 +1638,76 @@ def test_s6_checker_answers_seen_and_cannot_register(project):
     out = ck.seen_many([mol(0), mol(2), "NOT_STORED"])
     assert {k: x[0] for k, x in out.items()} == {mol(0): True, mol(2): True, "NOT_STORED": False}
     assert ck.seen(mol(1)) and not hasattr(ck, "register")
+
+
+# --- S9: approximate search is off unless ISAURA_NNS_ENDPOINT is set -------------------------------
+def _no_http(monkeypatch):
+  """Record every use of the NNS client's requests module (pull swallows its errors, so record)."""
+  import isaura.nns
+  calls = []
+
+  class NoRequests:
+    RequestException = Exception
+
+    def __getattr__(self, name):
+      calls.append(name)
+      raise RuntimeError(f"requests.{name} called")
+
+  monkeypatch.setattr(isaura.nns, "requests", NoRequests())
+  return calls
+
+
+@pytest.mark.parametrize("shell,env_file,on", [
+  (None, "NNS_ENDPOINT=http://127.0.0.1:8080\n", False),  # written by old configure as a default
+  ({"NNS_ENDPOINT": "http://x:1"}, None, False),
+  (None, "ISAURA_NNS_ENDPOINT=http://x:1\n", True),
+  ({"ISAURA_NNS_ENDPOINT": "http://x:1"}, None, True),
+])
+def test_s9_only_the_new_name_switches_approximate_search_on(tmp_path, shell, env_file, on):
+  rc, value, out = _settings(tmp_path, shell=shell, env_file=env_file, expr="c.NNS_ENDPOINT_BASE")
+  assert rc == 0, out
+  assert (value == "http://x:1") if on else value is None
+
+
+def test_s9_configure_does_not_turn_an_old_nns_endpoint_into_the_new_name():
+  configure = pytest.importorskip("isaura.configure")
+  out = configure._normalized({"NNS_ENDPOINT": "http://127.0.0.1:8080", "MINIO_ENDPOINT": "http://m:9"})
+  assert "ISAURA_NNS_ENDPOINT" not in out and out["ISAURA_MINIO_ENDPOINT"] == "http://m:9"
+
+
+@pytest.mark.parametrize("model,rows", KINDS)
+def test_s9_pull_and_copy_send_nothing_when_off(project, monkeypatch, tmp_path, model, rows):
+  b, v, store = project["bucket"], project["version"], project["store"]
+  calls = _no_http(monkeypatch)
+  persist_mixed_project(project, model, rows)
+  dst = f"proj-{uuid.uuid4().hex[:10]}"
+  store.ensure_bucket(dst)
+  assert pull_from(monkeypatch, b, model, v, dst, [mol(i) for i in range(4)], tmp_path) == 4
+  assert calls == []
+
+
+def test_s9_approximate_read_when_off_raises_a_clear_error(project):
+  b, v = project["bucket"], project["version"]
+  write(NARROW, v, b, narrow_rows(range(3)))
+  with IsauraReader(model_id=NARROW, model_version=v, bucket=b, input_csv=None, approximate=True) as r:
+    with pytest.raises(IsauraError, match="ISAURA_NNS_ENDPOINT"):
+      r.read(df=pd.DataFrame({"input": [mol(0)]}))
+
+
+def test_s9_insert_post_has_a_timeout_when_on(monkeypatch):
+  import isaura.nns as nns
+  seen = {}
+
+  class Resp:
+    text = "ok"
+
+  def post(self, url, **kw):
+    seen.update(kw)
+    return Resp()
+
+  monkeypatch.setattr(nns, "NNS_ENDPOINT_BASE", "http://nns.invalid")
+  monkeypatch.setattr("requests.sessions.Session.post", post)
+  monkeypatch.setattr(nns, "start_build_index", lambda *a, **k: {})
+  monkeypatch.setattr(nns, "build_index_status", lambda *a, **k: {})
+  nns.post_apprx(pd.DataFrame({"input": ["C"]}), "coll")
+  assert seen["timeout"] is not None and all(t for t in seen["timeout"])

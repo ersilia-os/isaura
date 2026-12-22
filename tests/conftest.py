@@ -53,7 +53,6 @@ os.environ.update({
   # so one MinIO can play both the local and the cloud store.
   "ISAURA_DEFAULT_BUCKET_NAME": LOCAL_PUB,
   "ISAURA_DEFAULT_PRIVATE_BUCKET_NAME": LOCAL_PRI,
-  "ISAURA_NNS_ENDPOINT": "http://127.0.0.1:9",  # nothing listens: NNS calls fail fast and are logged
 })
 
 import isaura.const as _const  # noqa: E402
