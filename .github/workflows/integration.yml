@@ -22,11 +22,10 @@ jobs:
           python-version: "3.12"
 
       - name: Install ruff
-        run: pip install "ruff>=0.12.9"
+        run: pip install "ruff==0.12.11"  # pinned: a newer ruff can add checks and fail CI with no code change
 
-      # Report-only until workstream 2 clears the existing warnings; then drop --exit-zero.
       - name: Run ruff
-        run: ruff check . --exit-zero
+        run: ruff check .
 
   tests:
     name: Unit and integration tests

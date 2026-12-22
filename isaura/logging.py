@@ -35,10 +35,8 @@ class Logger:
 
   def _log_to_console(self, level="INFO"):
     if self._console is not None:
-      try:
+      with contextlib.suppress(Exception):
         logger.remove(self._console)
-      except Exception:
-        pass
       self._console = None
     rich_handler = RichHandler(
       rich_tracebacks=True, markup=False, log_time_format="%H:%M:%S", show_path=False
@@ -54,10 +52,8 @@ class Logger:
 
   def _unlog_from_console(self):
     if self._console is not None:
-      try:
+      with contextlib.suppress(Exception):
         logger.remove(self._console)
-      except Exception:
-        pass
       self._console = None
 
   def set_verbosity(self, verbose):

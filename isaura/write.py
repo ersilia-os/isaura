@@ -29,6 +29,7 @@ from isaura.index import (
   BloomIndex, build_location_index, LocationSink, molecule_keys, PendingKeys, resolve_output_dimension,
   upload_catalog_json,
 )
+import contextlib
 
 
 def new_chunk_idx(after=0):
@@ -217,10 +218,8 @@ class ChunkState:
     os.replace(tmp, local)
     self.store.upload_file(local, self.bucket, os_key)
     self.uploaded_rows += rows
-    try:
+    with contextlib.suppress(OSError):
       os.remove(local)
-    except:
-      pass
     return os_key
 
   def _ensure_once(self):
@@ -271,10 +270,8 @@ class ChunkState:
     self.store.upload_file(self._open_path, self.bucket, os_key)
     self.uploaded_rows += self._open_rows
     logger.debug(f"[chunk] uploaded chunk idx={self._open_idx} rows={self._open_rows}")
-    try:
+    with contextlib.suppress(Exception):
       os.remove(self._open_path)
-    except Exception:
-      pass
     self.state["data"]["next"] = new_chunk_idx(self._open_idx)
     self._open_path = None
     self._open_idx = None

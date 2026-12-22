@@ -18,6 +18,7 @@ from isaura.const import (
 from isaura.errors import IsauraError
 from isaura.logging import logger
 from isaura.utils import cpu_cnt
+import contextlib
 
 
 CLOUD_PRIVATE_BUCKET = "isaura-private"
@@ -112,10 +113,8 @@ class _S3RangeFile:
     end = min(self._size - 1, start + self._block_size - 1)
     resp = self._client.get_object(Bucket=self._bucket, Key=self._key, Range=f"bytes={start}-{end}")
     body = resp["Body"].read()
-    try:
+    with contextlib.suppress(Exception):
       resp["Body"].close()
-    except Exception:
-      pass
     self._cache[block_idx] = body
     return body
 

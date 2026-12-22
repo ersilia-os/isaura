@@ -17,6 +17,7 @@ from isaura.const import (
 )
 from isaura.logging import logger
 from isaura.utils import chunk_index, chunk_order, cleanup_temp_dir, is_chunk_key, make_temp, rss_mb
+import contextlib
 
 
 def _safe_decode_rows(pf, target_bytes=WIDE_READ_TARGET_BYTES, floor=256, ceil=1_000_000):
@@ -169,10 +170,8 @@ def stream_parquet_filtered(
       try:
         fut.result()  # C3: a chunk that keeps failing fails the read instead of being skipped
       except Exception:
-        try:
+        with contextlib.suppress(Exception):
           os.remove(local)
-        except Exception:
-          pass
         raise
 
       try:
@@ -295,10 +294,8 @@ def stream_parquet_filtered(
       except Exception as e:
         raise RuntimeError(f"[stream] error reading {key}: {e}") from e
       finally:
-        try:
+        with contextlib.suppress(Exception):
           os.remove(local)
-        except Exception:
-          pass
   finally:
     # Stop pending/in-flight downloads before wiping tmpdir to avoid racing a
     # download thread writing into a directory being removed (early-exit / close).

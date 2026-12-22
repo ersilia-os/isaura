@@ -29,6 +29,7 @@ from isaura.index import (
 )
 from isaura.write import _SinkWriter
 from isaura.read import _reader_creds, IsauraReader
+import contextlib
 
 
 class _BaseTransfer:
@@ -370,10 +371,8 @@ class IsauraPush:
     except Exception as e:
       return (None, f"[push] failed {key}: {e}")
     finally:
-      try:
+      with contextlib.suppress(Exception):
         os.remove(local)
-      except Exception:
-        pass
 
   def _merge_bloom_index(self, local_store, src_bucket, cloud_store, dst_bucket, tmpdir):
     """Load cloud bloom+index, merge local entries in, persist back to cloud. Returns (entries, chunks)."""
@@ -470,10 +469,8 @@ class IsauraPush:
         dim = (read_catalog(local_store, src_bucket, base, tmpdir) or {}).get("output_dimension")
         upload_catalog_json(cloud_store, dst_bucket, base, merged_entries, cloud_chunks, tmpdir, dim)
       finally:
-        try:
+        with contextlib.suppress(Exception):
           shutil.rmtree(tmpdir)
-        except Exception:
-          pass
     if not has_data:
       raise IsauraError(
         f"No local data for {self.model_id}/{self.model_version} in isaura-public or isaura-private: nothing to push."

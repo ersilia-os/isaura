@@ -9,7 +9,7 @@ import shutil
 import sqlite3
 import time
 import uuid
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, suppress
 from isaura.const import (
   BLOOM_FILENAME, DEFAULT_BUCKET_NAME as PUB, INDEX_FORMAT, INDEX_SQLITE_FILE, INPUT_C, MIN_NNS_RESULT_SIZE,
   STREAM_PARQUET_THRESHOLD, WIDE_READ_BATCH_MEM_FRACTION, WIDE_READ_BATCH_ROWS, WIDE_READ_BATCH_ROWS_MAX,
@@ -283,10 +283,8 @@ class IsauraReader:
         schema_names = set(pq.ParquetFile(local).schema_arrow.names)
         return next((c for c in [header] + INPUT_C if c in schema_names), header)
       finally:
-        try:
+        with suppress(Exception):
           os.remove(local)
-        except Exception:
-          pass
     except Exception:
       return header
 
@@ -455,10 +453,8 @@ class IsauraReader:
       logger.warning(f"[read] index.sqlite lookup failed: {e} — full scan")
       return None
     finally:
-      try:
+      with suppress(Exception):
         os.remove(local)
-      except Exception:
-        pass
     if found < len(uniq):
       logger.debug(f"[read] index covers {found}/{len(uniq)} keys — full scan (fallback)")
       return None
@@ -570,10 +566,8 @@ class IsauraReader:
             w.write_table(part)
       finally:
         for w in writers.values():
-          try:
+          with suppress(Exception):
             w.close()
-          except Exception:
-            pass
 
       logger.debug(
         f"[reorder] scattered rows={scattered} buckets={len(bucket_paths)} span={span} "

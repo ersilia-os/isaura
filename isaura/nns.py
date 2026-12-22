@@ -188,7 +188,6 @@ def get_apprx(inputs, collection, fallback_search=None):
     logger.info(f"Sending {len(inputs)} inputs for ANN search")
     ok, meta = ensure_index_ready(collection, max_wait_s=BUILD_MAX_WAIT)
     if not ok:
-      st = meta.get("status", {})
       err = meta.get("error", "index_not_ready")
       logger.error(f"ANN index not ready collection={collection} error={err}")
       if callable(fallback_search):

@@ -9,8 +9,6 @@ from rich.progress import (
 )
 from rich.table import Table
 
-from isaura.utils import rss_mb
-
 
 _CSV_SPECIAL = r'[,"\r\n]'
 

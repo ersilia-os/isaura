@@ -29,6 +29,7 @@ from isaura.index import (
   upload_catalog_json,
 )
 from isaura.read import molecule_header
+import contextlib
 
 
 class IsauraMolRemover:
@@ -120,10 +121,8 @@ class IsauraMolRemover:
       return (rows_before, rows_after)
     finally:
       for f in [local, local_out]:
-        try:
+        with contextlib.suppress(Exception):
           os.remove(f)
-        except Exception:
-          pass
 
   def _has_file(self, name):
     """Whether {base}/name exists; only a 404 means absent (other errors raise)."""
@@ -141,10 +140,8 @@ class IsauraMolRemover:
 
   def _delete_index_sqlite(self):
     """Drop index.sqlite (readers then fall back to a full scan)."""
-    try:
+    with contextlib.suppress(Exception):
       self.store.client.delete_object(Bucket=self.bucket, Key=f"{self.base_prefix}/{INDEX_SQLITE_FILE}")
-    except Exception:
-      pass
 
   def _update_access_json(self, to_remove):
     """Remove deleted molecules from the per-model access.json and re-upload."""
@@ -163,10 +160,8 @@ class IsauraMolRemover:
     except Exception as e:
       logger.debug(f"[remove] access.json update skipped: {e}")
     finally:
-      try:
+      with contextlib.suppress(Exception):
         os.remove(local)
-      except Exception:
-        pass
 
   def remove(self, show_progress=True):
     """Remove the specified molecules from the store.
@@ -380,10 +375,8 @@ class IsauraInspect:
         pass
       o = client.get_object(Bucket=bucket, Key=key)
       body = o["Body"].read()
-      try:
+      with contextlib.suppress(Exception):
         o["Body"].close()
-      except Exception:
-        pass
       return json.loads(body.decode("utf-8"))
     except Exception:
       return None
@@ -494,10 +487,8 @@ class IsauraInspect:
       pf = pq.ParquetFile(f)
       md = pf.metadata
       n = int(md.num_rows) if md is not None else None
-      try:
+      with contextlib.suppress(Exception):
         f.close()
-      except Exception:
-        pass
       if n is not None:
         self._rowcount_cache[ck] = n
       return n
@@ -583,10 +574,8 @@ class IsauraInspect:
       f = _S3RangeFile(client, bucket, parquet_key, size=size, block_size=self.parquet_block_size)
       pf = pq.ParquetFile(f)
       cols = list(pf.schema_arrow.names)
-      try:
+      with contextlib.suppress(Exception):
         f.close()
-      except Exception:
-        pass
       return cols
     except Exception:
       return None

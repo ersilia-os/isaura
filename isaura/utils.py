@@ -88,10 +88,8 @@ def release_temp_dirs(owner):
   finalizers = list(getattr(owner, "_temp_dir_finalizers", []) or [])
   owner._temp_dir_finalizers = []
   for finalizer in finalizers:
-    try:
+    with contextlib.suppress(Exception):
       finalizer()
-    except Exception:
-      pass
 
 
 @atexit.register

@@ -17,6 +17,7 @@ from isaura.logging import logger
 from isaura.metadata import output_dimension_from_metadata
 from isaura.utils import chunk_index, list_chunks
 from isaura.storage import _S3RangeFile, download_if_exists, upload_or_raise
+import contextlib
 
 
 class BloomIndex:
@@ -356,10 +357,8 @@ def read_index_keys(store, bucket, base, tmpdir):
   except Exception:
     return None
   finally:
-    try:
+    with contextlib.suppress(Exception):
       os.remove(local)
-    except Exception:
-      pass
 
 
 def read_catalog(store, bucket, base, tmpdir):
@@ -474,10 +473,8 @@ def scan_chunk_locations(store, bucket, base, tmpdir, key_cols=_INPUT_C, only=No
           col = pf.read_row_group(rg, columns=[kc]).column(kc).to_pylist()
           sink.add(col, cidx, [rg] * len(col))
       finally:
-        try:
+        with contextlib.suppress(Exception):
           os.remove(local)
-        except Exception:
-          pass
   except BaseException:
     sink.close()
     raise
@@ -513,7 +510,5 @@ def upload_catalog_json(store, bucket, base_prefix, entries, chunks, tmpdir, out
   except Exception as e:
     logger.warning(f"catalog.json upload failed: {e}")
   finally:
-    try:
+    with contextlib.suppress(Exception):
       os.remove(local)
-    except Exception:
-      pass
