@@ -230,13 +230,13 @@ These ship in isaura **2.5.0**, together with the configuration clean-up of work
 
 | Change | Where | Why |
 |---|---|---|
-| Configurable remote: AWS (no `endpoint_url`, real region, virtual-hosted URLs, TLS) or MinIO | `MinioStore`, `DuckDBMinio` in [isaura/base.py](isaura/base.py); [isaura/metadata.py](isaura/metadata.py) | Region `us-east-1` and path-style URLs are hardcoded today |
+| Configurable remote: AWS (no `endpoint_url`, real region, virtual-hosted URLs, TLS) or MinIO | `MinioStore`, `DuckDBMinio` in [isaura/storage.py](isaura/storage.py); [isaura/metadata.py](isaura/metadata.py) | Region `us-east-1` and path-style URLs are hardcoded today |
 | Remove the hardcoded Tailscale IP and the old-IP patch | [isaura/const.py](isaura/const.py) | Production must not depend on a private address |
 | Health check with `head_bucket` instead of `/minio/health/ready` | `MinioStore.ping` | The MinIO-only URL does not exist on S3, so every remote command would stop |
 | Credential check without `list_buckets` | `MinioStore.credential_check` | Limited roles cannot list all buckets |
 | `isaura info --remote` lists the known buckets and the project prefixes | [isaura/cli.py](isaura/cli.py) | Same reason |
 | Projects as prefixes in `ersilia-isaura-projects`; `create` / `delete` act on a prefix; `access.json` at `<project>/access.json` | `ensure_bucket`, `require_bucket`, CLI `create`, `delete`, `persist` | No bucket creation on AWS by users |
-| `push` no longer creates buckets | `IsauraPush` in [isaura/manage.py](isaura/manage.py) | Same reason |
+| `push` no longer creates buckets | `IsauraPush` in [isaura/transfer.py](isaura/transfer.py) | Same reason |
 | Credential provider: API key → broker, else AWS chain; refresh | new module | Access design above |
 | Session token in boto3 and DuckDB | `MinioStore`, `DuckDBMinio` | Temporary credentials need it |
 | Write lock per model/version: create `<base>/.lock` with a conditional PUT (`If-None-Match: *`), remove it when done; `isaura unlock` for stale locks | writer, push, remove, copy, move | Several people write at once; today the last upload silently wins |

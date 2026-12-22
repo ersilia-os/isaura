@@ -146,7 +146,7 @@ def _try_credential_check(endpoint, access, secret) -> tuple[bool | None, str]:
     Returns (None, message) if the server is unreachable,
     (True, message) on success, (False, message) on auth failure.
     """
-    from isaura.base import MinioStore
+    from isaura.storage import MinioStore
     try:
         store = MinioStore(endpoint=endpoint, access=access, secret=secret)
     except Exception:

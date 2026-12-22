@@ -6,10 +6,13 @@ import pytest
 pq = pytest.importorskip("pyarrow.parquet")
 pa = pytest.importorskip("pyarrow")
 
-from isaura.base import ChunkState, _BaseTransfer, LocationSink, build_location_index
+from isaura.index import LocationSink, build_location_index
+from isaura.write import ChunkState
+from isaura.transfer import _BaseTransfer
 from isaura.const import MAX_ROWS, MAX_ROWS_PER_FILE
 from isaura.parquet import chunk_row_limit
-from isaura.manage import IsauraReader, IsauraWriter
+from isaura.write import IsauraWriter
+from isaura.read import IsauraReader
 from isaura.stream import stream_parquet_filtered
 
 
@@ -176,8 +179,8 @@ def test_wide_chunk_calibrates_chunk_size_from_bytes(tmp_path, monkeypatch):
   # Tiny byte targets so file_rows is derived small and files roll over; assert
   # every non-final chunk is exactly the calibrated file_rows (bytes, not a fixed
   # row count) with a single trailing partial, and all rows survive in order.
-  monkeypatch.setattr("isaura.base.WIDE_TARGET_FILE_BYTES", 200_000)
-  monkeypatch.setattr("isaura.base.WIDE_TARGET_ROWGROUP_BYTES", 50_000)
+  monkeypatch.setattr("isaura.write.WIDE_TARGET_FILE_BYTES", 200_000)
+  monkeypatch.setattr("isaura.write.WIDE_TARGET_ROWGROUP_BYTES", 50_000)
   store = LocalStore(str(tmp_path))
   tranche = ChunkState(
     store, "bucket", "model/v1/tranches", str(tmp_path), 999999, output_dimension=150
@@ -218,8 +221,8 @@ def test_wide_chunk_row_groups_coalesced_to_target(tmp_path, monkeypatch):
   # Row groups must be coalesced to the calibrated write_batch_rows regardless of how
   # small each flush is; pre-fix each tiny flush became its own row group (the 64 MB
   # WIDE_TARGET_ROWGROUP_BYTES knob was dead). Assert uniform rg-sized groups + one partial.
-  monkeypatch.setattr("isaura.base.WIDE_TARGET_FILE_BYTES", 400_000)
-  monkeypatch.setattr("isaura.base.WIDE_TARGET_ROWGROUP_BYTES", 100_000)
+  monkeypatch.setattr("isaura.write.WIDE_TARGET_FILE_BYTES", 400_000)
+  monkeypatch.setattr("isaura.write.WIDE_TARGET_ROWGROUP_BYTES", 100_000)
   store = LocalStore(str(tmp_path))
   tranche = ChunkState(
     store, "bucket", "model/v1/tranches", str(tmp_path), 999999, output_dimension=150
@@ -243,8 +246,8 @@ def test_wide_loc_capture_matches_actual_layout(tmp_path, monkeypatch):
   # W4 step 1: as wide chunks are written, the LocationSink must record each key's
   # ACTUAL (chunk, row_group). Cross-check against the real layout by reading the input
   # column back per row group from every chunk. Many one-row flushes exercise coalescing.
-  monkeypatch.setattr("isaura.base.WIDE_TARGET_FILE_BYTES", 400_000)
-  monkeypatch.setattr("isaura.base.WIDE_TARGET_ROWGROUP_BYTES", 100_000)
+  monkeypatch.setattr("isaura.write.WIDE_TARGET_FILE_BYTES", 400_000)
+  monkeypatch.setattr("isaura.write.WIDE_TARGET_ROWGROUP_BYTES", 100_000)
   store = LocalStore(str(tmp_path))
   tranche = ChunkState(
     store, "bucket", "model/v1/tranches", str(tmp_path), 999999, output_dimension=150
@@ -294,8 +297,8 @@ def test_wide_location_index_built_and_uploaded(tmp_path, monkeypatch):
   # W4 step 2: finalize the captured locations into index.sqlite (unique key index + meta
   # marker) and upload it. Its loc rows must match the actual parquet layout.
   import glob, sqlite3
-  monkeypatch.setattr("isaura.base.WIDE_TARGET_FILE_BYTES", 400_000)
-  monkeypatch.setattr("isaura.base.WIDE_TARGET_ROWGROUP_BYTES", 100_000)
+  monkeypatch.setattr("isaura.write.WIDE_TARGET_FILE_BYTES", 400_000)
+  monkeypatch.setattr("isaura.write.WIDE_TARGET_ROWGROUP_BYTES", 100_000)
   store = LocalStore(str(tmp_path))
   base = "model/v1/tranches"
   tranche = ChunkState(store, "bucket", base, str(tmp_path), 999999, output_dimension=150)
@@ -341,8 +344,8 @@ def test_wide_location_index_skips_upload_when_empty(tmp_path):
 
 def _build_wide_store_with_index(tmp_path, monkeypatch, n=400, ncols=150):
   # Small byte targets so the data rolls into several chunks (pruning is observable).
-  monkeypatch.setattr("isaura.base.WIDE_TARGET_FILE_BYTES", 200_000)
-  monkeypatch.setattr("isaura.base.WIDE_TARGET_ROWGROUP_BYTES", 50_000)
+  monkeypatch.setattr("isaura.write.WIDE_TARGET_FILE_BYTES", 200_000)
+  monkeypatch.setattr("isaura.write.WIDE_TARGET_ROWGROUP_BYTES", 50_000)
   store = LocalStore(str(tmp_path))
   base = "model/v1/tranches"
   tr = ChunkState(store, "bucket", base, str(tmp_path), 999999, output_dimension=ncols)
@@ -371,7 +374,7 @@ def _concat_stream(store, base, wanted, locations):
 def test_wide_index_prune_matches_full_scan(tmp_path, monkeypatch):
   # A clustered read must (a) select fewer chunks than the total and (b) return output
   # byte-identical to a full scan (locations=None). Correctness first, speed second.
-  from isaura.manage import IsauraReader
+  from isaura.read import IsauraReader
   store, base = _build_wide_store_with_index(tmp_path, monkeypatch, n=400)
   import glob
   n_chunks = len(glob.glob(os.path.join(str(tmp_path), "bucket", base, "data", "chunk_*.parquet")))
@@ -391,7 +394,7 @@ def test_wide_index_prune_matches_full_scan(tmp_path, monkeypatch):
 def test_wide_index_coverage_fallback_returns_none(tmp_path, monkeypatch):
   # A wanted key absent from the index (stale/partial) must force a full scan, never a
   # silent miss. _compute_wide_locations returns None so the streamer scans everything.
-  from isaura.manage import IsauraReader
+  from isaura.read import IsauraReader
   store, base = _build_wide_store_with_index(tmp_path, monkeypatch, n=200)
   stub = _reader_stub(store, base, tmp_path)
   assert IsauraReader._compute_wide_locations(stub, ["s1", "s2"]) is not None
@@ -402,7 +405,7 @@ def test_rewrite_chunk_preserves_zstd_compression(tmp_path):
   # A delete rewrites chunks; it must re-compress with the write path's codec (zstd), not
   # ParquetWriter's snappy default — otherwise removing rows grows the model on disk.
   import types
-  from isaura.manage import IsauraMolRemover
+  from isaura.admin import IsauraMolRemover
   store = LocalStore(str(tmp_path))
   base = "model/v1/tranches"
   chunk_key = f"{base}/data/chunk_1.parquet"
@@ -426,7 +429,7 @@ def test_rewrite_chunk_preserves_zstd_compression(tmp_path):
 
 def test_wide_index_absent_returns_none(tmp_path):
   # No index.sqlite at all -> full scan (legacy models).
-  from isaura.manage import IsauraReader
+  from isaura.read import IsauraReader
   store = LocalStore(str(tmp_path))
   base = "model/v1/tranches"
   os.makedirs(os.path.join(str(tmp_path), "bucket", base, "data"), exist_ok=True)
@@ -439,8 +442,8 @@ def test_wide_push_merge_unions_bloom_from_sqlite(tmp_path, monkeypatch):
   # source's keys into the cloud bloom (so pushed molecules are found) and NOT create a
   # cloud index.json.
   import types
-  from isaura.base import BloomIndex
-  from isaura.manage import IsauraPush
+  from isaura.index import BloomIndex
+  from isaura.transfer import IsauraPush
   store, base = _build_wide_store_with_index(tmp_path, monkeypatch, n=200)  # source bucket="bucket"
   assert not os.path.exists(os.path.join(str(tmp_path), "bucket", base, "index.json"))
   push = types.SimpleNamespace(model_id="model", model_version="v1")
@@ -455,7 +458,7 @@ def test_wide_push_merge_unions_bloom_from_sqlite(tmp_path, monkeypatch):
 
 def test_inspect_load_index_falls_back_to_sqlite(tmp_path, monkeypatch):
   # Inspect (4e): a wide model with no index.json must enumerate its keys via index.sqlite.
-  from isaura.manage import IsauraInspect
+  from isaura.admin import IsauraInspect
   store, base = _build_wide_store_with_index(tmp_path, monkeypatch, n=150)
   insp = IsauraInspect(cloud=False)
   insp._clients = lambda b: (store,)
@@ -472,8 +475,9 @@ def test_push_and_inspect_see_every_key_when_index_is_partial(tmp_path, monkeypa
   # Before K8 each write session uploaded an index.sqlite with only its own keys. Push and inspect must
   # still see every stored molecule (rebuilt from the chunks), not just the last session's.
   import json, sqlite3, types
-  from isaura.base import BloomIndex
-  from isaura.manage import IsauraInspect, IsauraPush
+  from isaura.index import BloomIndex
+  from isaura.transfer import IsauraPush
+  from isaura.admin import IsauraInspect
   store, base = _build_wide_store_with_index(tmp_path, monkeypatch, n=200)
   s2 = tmp_path / "session2"
   s2.mkdir()
@@ -528,11 +532,11 @@ def test_reader_read_batched_to_csv_skips_index_load(monkeypatch, tmp_path):
     def seen(self, v):
       return True
 
-  monkeypatch.setattr("isaura.manage.MinioStore", FakeStore)
-  monkeypatch.setattr("isaura.manage.DuckDBMinio", FakeDuck)
-  monkeypatch.setattr("isaura.manage.BloomIndex", FakeBloom)
+  monkeypatch.setattr("isaura.read.MinioStore", FakeStore)
+  monkeypatch.setattr("isaura.read.DuckDBMinio", FakeDuck)
+  monkeypatch.setattr("isaura.read.BloomIndex", FakeBloom)
   monkeypatch.setattr(
-    "isaura.manage.list_parquet_keys", lambda *args, **kwargs: ["s3://bucket/fake/chunk_1.parquet"]
+    "isaura.read.list_parquet_keys", lambda *args, **kwargs: ["s3://bucket/fake/chunk_1.parquet"]
   )
 
   called = {"query_batched": 0}
@@ -544,7 +548,7 @@ def test_reader_read_batched_to_csv_skips_index_load(monkeypatch, tmp_path):
       {"input": "b", "x": 2.5},
     ])
 
-  monkeypatch.setattr("isaura.manage.query_batched", fake_query_batched)
+  monkeypatch.setattr("isaura.read.query_batched", fake_query_batched)
 
   reader = IsauraReader(
     model_id="m", model_version="v1", bucket="bucket", input_csv="unused.csv", approximate=False
@@ -582,19 +586,19 @@ def test_reader_read_streaming_mode_skips_duckdb(monkeypatch):
     def seen(self, v):
       return True
 
-  monkeypatch.setattr("isaura.manage.MinioStore", FakeStore)
-  monkeypatch.setattr("isaura.manage.DuckDBMinio", FakeDuck)
-  monkeypatch.setattr("isaura.manage.BloomIndex", FakeBloom)
-  monkeypatch.setattr("isaura.manage.STREAM_PARQUET_THRESHOLD", 1)
+  monkeypatch.setattr("isaura.read.MinioStore", FakeStore)
+  monkeypatch.setattr("isaura.read.DuckDBMinio", FakeDuck)
+  monkeypatch.setattr("isaura.read.BloomIndex", FakeBloom)
+  monkeypatch.setattr("isaura.read.STREAM_PARQUET_THRESHOLD", 1)
   monkeypatch.setattr(
-    "isaura.manage.query_batched",
+    "isaura.read.query_batched",
     lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("duckdb path should not run")),
   )
 
   def fake_stream(*args, **kwargs):  # store order, not input order: S1 reorders on disk
     yield pd.DataFrame([{"input": "b", "x": 2.5}, {"input": "a", "x": 1.5}])
 
-  monkeypatch.setattr("isaura.manage.stream_parquet_filtered", fake_stream)
+  monkeypatch.setattr("isaura.read.stream_parquet_filtered", fake_stream)
 
   reader = IsauraReader(
     model_id="m", model_version="v1", bucket="bucket", input_csv="unused.csv", approximate=False
@@ -628,12 +632,12 @@ def test_reader_read_batched_streaming_mode_skips_duckdb(monkeypatch, tmp_path):
     def seen(self, v):
       return True
 
-  monkeypatch.setattr("isaura.manage.MinioStore", FakeStore)
-  monkeypatch.setattr("isaura.manage.DuckDBMinio", FakeDuck)
-  monkeypatch.setattr("isaura.manage.BloomIndex", FakeBloom)
-  monkeypatch.setattr("isaura.manage.STREAM_PARQUET_THRESHOLD", 1)
+  monkeypatch.setattr("isaura.read.MinioStore", FakeStore)
+  monkeypatch.setattr("isaura.read.DuckDBMinio", FakeDuck)
+  monkeypatch.setattr("isaura.read.BloomIndex", FakeBloom)
+  monkeypatch.setattr("isaura.read.STREAM_PARQUET_THRESHOLD", 1)
   monkeypatch.setattr(
-    "isaura.manage.query_batched",
+    "isaura.read.query_batched",
     lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("duckdb path should not run")),
   )
 
@@ -641,7 +645,7 @@ def test_reader_read_batched_streaming_mode_skips_duckdb(monkeypatch, tmp_path):
     yield pd.DataFrame([{"input": "b", "x": 2.5}])
     yield pd.DataFrame([{"input": "a", "x": 1.5}])
 
-  monkeypatch.setattr("isaura.manage.stream_parquet_filtered", fake_stream)
+  monkeypatch.setattr("isaura.read.stream_parquet_filtered", fake_stream)
 
   reader = IsauraReader(
     model_id="m", model_version="v1", bucket="bucket", input_csv="unused.csv", approximate=False
@@ -756,7 +760,7 @@ class _SinkStore(LocalStore):
 
 
 def _sink_roundtrip(tmp_path, df, model_id="eosTEST", output_dimension=None):
-  from isaura.base import _SinkWriter
+  from isaura.write import _SinkWriter
   store = _SinkStore(str(tmp_path))
   w = _SinkWriter(store, "bucket", model_id, "v1", str(tmp_path / "tmp"), max_rows=1000, output_dimension=output_dimension)
   w.add_rows(df)
@@ -812,10 +816,10 @@ def test_reader_wide_model_uses_fast_stream_then_reorders(monkeypatch):
     def seen(self, v):
       return True
 
-  monkeypatch.setattr("isaura.manage.MinioStore", FakeStore)
-  monkeypatch.setattr("isaura.manage.DuckDBMinio", FakeDuck)
-  monkeypatch.setattr("isaura.manage.BloomIndex", FakeBloom)
-  monkeypatch.setattr("isaura.manage.fetch_schema_from_github", lambda model_id: {"OutputDimension": 150})
+  monkeypatch.setattr("isaura.read.MinioStore", FakeStore)
+  monkeypatch.setattr("isaura.read.DuckDBMinio", FakeDuck)
+  monkeypatch.setattr("isaura.read.BloomIndex", FakeBloom)
+  monkeypatch.setattr("isaura.read.fetch_schema_from_github", lambda model_id: {"OutputDimension": 150})
 
   called = {"stream": 0}
 
@@ -823,7 +827,7 @@ def test_reader_wide_model_uses_fast_stream_then_reorders(monkeypatch):
     called["stream"] += 1
     yield pd.DataFrame([{"input": "b", "x": 2.5}, {"input": "a", "x": 1.5}])
 
-  monkeypatch.setattr("isaura.manage.stream_parquet_filtered", fake_stream)
+  monkeypatch.setattr("isaura.read.stream_parquet_filtered", fake_stream)
 
   reader = IsauraReader(
     model_id="m", model_version="v1", bucket="bucket", input_csv="unused.csv", approximate=False
@@ -859,10 +863,10 @@ def test_reader_wide_model_unordered_streams_without_reordering(monkeypatch):
     def seen(self, v):
       return True
 
-  monkeypatch.setattr("isaura.manage.MinioStore", FakeStore)
-  monkeypatch.setattr("isaura.manage.DuckDBMinio", FakeDuck)
-  monkeypatch.setattr("isaura.manage.BloomIndex", FakeBloom)
-  monkeypatch.setattr("isaura.manage.fetch_schema_from_github", lambda model_id: {"OutputDimension": 150})
+  monkeypatch.setattr("isaura.read.MinioStore", FakeStore)
+  monkeypatch.setattr("isaura.read.DuckDBMinio", FakeDuck)
+  monkeypatch.setattr("isaura.read.BloomIndex", FakeBloom)
+  monkeypatch.setattr("isaura.read.fetch_schema_from_github", lambda model_id: {"OutputDimension": 150})
 
   called = {"stream": 0}
 
@@ -871,7 +875,7 @@ def test_reader_wide_model_unordered_streams_without_reordering(monkeypatch):
     yield pd.DataFrame([{"input": "b", "x": 2.5}])
     yield pd.DataFrame([{"input": "a", "x": 1.5}])
 
-  monkeypatch.setattr("isaura.manage.stream_parquet_filtered", fake_stream)
+  monkeypatch.setattr("isaura.read.stream_parquet_filtered", fake_stream)
 
   reader = IsauraReader(
     model_id="m", model_version="v1", bucket="bucket", input_csv="unused.csv", approximate=False
@@ -913,10 +917,10 @@ def test_reader_wide_model_read_preserves_input_descriptor_pairing(monkeypatch, 
     def seen(self, v):
       return True
 
-  monkeypatch.setattr("isaura.manage.MinioStore", FakeStore)
-  monkeypatch.setattr("isaura.manage.DuckDBMinio", FakeDuck)
-  monkeypatch.setattr("isaura.manage.BloomIndex", FakeBloom)
-  monkeypatch.setattr("isaura.manage.fetch_schema_from_github", lambda model_id: {"OutputDimension": 150})
+  monkeypatch.setattr("isaura.read.MinioStore", FakeStore)
+  monkeypatch.setattr("isaura.read.DuckDBMinio", FakeDuck)
+  monkeypatch.setattr("isaura.read.BloomIndex", FakeBloom)
+  monkeypatch.setattr("isaura.read.fetch_schema_from_github", lambda model_id: {"OutputDimension": 150})
 
   # Stored descriptors (each value encodes its own input so a mismatch is
   # visible). The wide read streams chunk files (here shuffled, with one input
@@ -932,7 +936,7 @@ def test_reader_wide_model_read_preserves_input_descriptor_pairing(monkeypatch, 
     # Rows come back shuffled and missing "smiB" — reorder must fix both.
     yield pd.DataFrame(stored_rows)
 
-  monkeypatch.setattr("isaura.manage.stream_parquet_filtered", fake_stream)
+  monkeypatch.setattr("isaura.read.stream_parquet_filtered", fake_stream)
 
   reader = IsauraReader(
     model_id="m", model_version="v1", bucket="bucket", input_csv="unused.csv", approximate=False
@@ -979,10 +983,10 @@ def _make_wide_reader(monkeypatch):
     def seen(self, v):
       return True
 
-  monkeypatch.setattr("isaura.manage.MinioStore", FakeStore)
-  monkeypatch.setattr("isaura.manage.DuckDBMinio", FakeDuck)
-  monkeypatch.setattr("isaura.manage.BloomIndex", FakeBloom)
-  monkeypatch.setattr("isaura.manage.fetch_schema_from_github", lambda model_id: {"OutputDimension": 150})
+  monkeypatch.setattr("isaura.read.MinioStore", FakeStore)
+  monkeypatch.setattr("isaura.read.DuckDBMinio", FakeDuck)
+  monkeypatch.setattr("isaura.read.BloomIndex", FakeBloom)
+  monkeypatch.setattr("isaura.read.fetch_schema_from_github", lambda model_id: {"OutputDimension": 150})
   return IsauraReader(
     model_id="m", model_version="v1", bucket="bucket", input_csv="unused.csv", approximate=False
   )
@@ -992,8 +996,8 @@ def test_reorder_external_worst_case_order_is_bounded(monkeypatch):
   # wanted[0]'s row arrives in the LAST chunk — the case that OOMs an in-memory
   # ordered buffer. Force a tiny bucket span so we exercise multiple buckets and
   # assert the gather never loads more than one span of rows at once.
-  monkeypatch.setattr("isaura.manage.WIDE_REORDER_BUCKET_ROWS", 2)
-  monkeypatch.setattr("isaura.manage.WIDE_REORDER_MAX_OPEN_BUCKETS", 256)
+  monkeypatch.setattr("isaura.read.WIDE_REORDER_BUCKET_ROWS", 2)
+  monkeypatch.setattr("isaura.read.WIDE_REORDER_MAX_OPEN_BUCKETS", 256)
   reader = _make_wide_reader(monkeypatch)
 
   wanted = ["a", "b", "c", "d", "e"]
@@ -1004,7 +1008,7 @@ def test_reorder_external_worst_case_order_is_bounded(monkeypatch):
     pd.DataFrame([{"input": "a", "x": 0.0}]),
   ]
 
-  import isaura.manage as mgr
+  import isaura.read as mgr
   real_read_table = mgr.pq.read_table
   max_bucket_rows = {"n": 0}
 
@@ -1013,7 +1017,7 @@ def test_reorder_external_worst_case_order_is_bounded(monkeypatch):
     max_bucket_rows["n"] = max(max_bucket_rows["n"], tbl.num_rows)
     return tbl
 
-  monkeypatch.setattr("isaura.manage.pq.read_table", spy_read_table)
+  monkeypatch.setattr("isaura.read.pq.read_table", spy_read_table)
 
   out = pd.concat(list(reader._reorder_external(wanted, "input", iter(chunks), batch_size=10)), ignore_index=True)
 
@@ -1031,7 +1035,7 @@ def test_reorder_external_pairing_guard_raises_on_mismatch(monkeypatch):
   # the input position it was filed under — the fatal mispairing the guard
   # must catch instead of silently emitting wrong descriptors.
   import pyarrow as pa
-  import isaura.manage as mgr
+  import isaura.read as mgr
   real_read_table = mgr.pq.read_table
 
   def corrupt_read_table(path, *a, **k):
@@ -1040,7 +1044,7 @@ def test_reorder_external_pairing_guard_raises_on_mismatch(monkeypatch):
     df["input"] = "WRONG"
     return pa.Table.from_pandas(df, preserve_index=False)
 
-  monkeypatch.setattr("isaura.manage.pq.read_table", corrupt_read_table)
+  monkeypatch.setattr("isaura.read.pq.read_table", corrupt_read_table)
 
   chunks = [pd.DataFrame([{"input": "a", "x": 1.0}, {"input": "b", "x": 2.0}])]
   with pytest.raises(ValueError, match="FATAL"):
@@ -1088,7 +1092,7 @@ def test_reorder_external_cleans_spill_dir(monkeypatch):
 def test_writer_requires_explicit_bucket():
   # API must not silently default to the canonical isaura-public bucket (the CLI requires -pn).
   # The check fires before any store/metadata work, so no mocks are needed.
-  from isaura.manage import IsauraWriter
+  from isaura.write import IsauraWriter
   with pytest.raises(ValueError, match="bucket"):
     IsauraWriter(input_csv="x.csv", model_id="m", model_version="v1")
   with pytest.raises(ValueError, match="bucket"):
@@ -1129,10 +1133,10 @@ def test_writer_uses_small_chunks_for_wide_models(monkeypatch):
     def flush_df(self, df, schema_cols):
       return None
 
-  monkeypatch.setattr("isaura.manage.MinioStore", FakeStore)
-  monkeypatch.setattr("isaura.manage.BloomIndex", FakeBloom)
-  monkeypatch.setattr("isaura.manage.ChunkState", FakeChunkState)
-  monkeypatch.setattr("isaura.manage.fetch_schema_from_github", lambda model_id: {"OutputDimension": 150})
+  monkeypatch.setattr("isaura.write.MinioStore", FakeStore)
+  monkeypatch.setattr("isaura.write.BloomIndex", FakeBloom)
+  monkeypatch.setattr("isaura.write.ChunkState", FakeChunkState)
+  monkeypatch.setattr("isaura.write.fetch_schema_from_github", lambda model_id: {"OutputDimension": 150})
 
   writer = IsauraWriter(input_csv="unused.csv", model_id="m", model_version="v1", bucket="bucket")
   assert writer.max_rows == MAX_ROWS_PER_FILE
@@ -1187,11 +1191,11 @@ def test_writer_buffers_rows_until_flush(monkeypatch):
     def finalize_chunks(self):
       return None
 
-  monkeypatch.setattr("isaura.manage.MinioStore", FakeStore)
-  monkeypatch.setattr("isaura.manage.BloomIndex", FakeBloom)
-  monkeypatch.setattr("isaura.manage.ChunkState", FakeChunkState)
-  monkeypatch.setattr("isaura.manage.fetch_schema_from_github", lambda model_id: {"OutputDimension": 10})
-  monkeypatch.setattr("isaura.manage.resolve_write_types", lambda model_id, cols: {})  # C7: no GitHub
+  monkeypatch.setattr("isaura.write.MinioStore", FakeStore)
+  monkeypatch.setattr("isaura.write.BloomIndex", FakeBloom)
+  monkeypatch.setattr("isaura.write.ChunkState", FakeChunkState)
+  monkeypatch.setattr("isaura.write.fetch_schema_from_github", lambda model_id: {"OutputDimension": 10})
+  monkeypatch.setattr("isaura.write.resolve_write_types", lambda model_id, cols: {})  # C7: no GitHub
 
   writer = IsauraWriter(input_csv="unused.csv", model_id="m", model_version="v1", bucket="bucket")
   writer.write(df=pd.DataFrame([{"input": "a", "x": 1}, {"input": "b", "x": 2}]), show_progress=False)
@@ -1231,11 +1235,11 @@ def test_reader_tempdir_is_cleaned_when_instance_is_collected(monkeypatch, tmp_p
     created.append(path)
     return str(path)
 
-  monkeypatch.setattr("isaura.manage.MinioStore", FakeStore)
-  monkeypatch.setattr("isaura.manage.DuckDBMinio", FakeDuck)
-  monkeypatch.setattr("isaura.manage.BloomIndex", FakeBloom)
-  monkeypatch.setattr("isaura.manage.fetch_schema_from_github", lambda model_id: {})
-  monkeypatch.setattr("isaura.manage.make_temp", fake_make_temp)
+  monkeypatch.setattr("isaura.read.MinioStore", FakeStore)
+  monkeypatch.setattr("isaura.read.DuckDBMinio", FakeDuck)
+  monkeypatch.setattr("isaura.read.BloomIndex", FakeBloom)
+  monkeypatch.setattr("isaura.read.fetch_schema_from_github", lambda model_id: {})
+  monkeypatch.setattr("isaura.read.make_temp", fake_make_temp)
 
   def build_reader():
     reader = IsauraReader(
@@ -1281,10 +1285,10 @@ def test_base_transfer_close_removes_owned_tempdirs(monkeypatch, tmp_path):
     created.append(path)
     return str(path)
 
-  monkeypatch.setattr("isaura.base.MinioStore", FakeStore)
-  monkeypatch.setattr("isaura.base.DuckDBMinio", FakeDuck)
-  monkeypatch.setattr("isaura.base.BloomIndex", FakeBloom)
-  monkeypatch.setattr("isaura.base.make_temp", fake_make_temp)
+  monkeypatch.setattr("isaura.transfer.MinioStore", FakeStore)
+  monkeypatch.setattr("isaura.transfer.DuckDBMinio", FakeDuck)
+  monkeypatch.setattr("isaura.transfer.BloomIndex", FakeBloom)
+  monkeypatch.setattr("isaura.transfer.make_temp", fake_make_temp)
 
   transfer = _BaseTransfer("m", "v1", "bucket")
   owned = [transfer.tmpdir, transfer.tmpdir_sinkw]
@@ -1419,9 +1423,9 @@ def _fake_reader(monkeypatch, tmp_path):
     def seen(self, v):
       return True
 
-  monkeypatch.setattr("isaura.manage.MinioStore", FakeStore)
-  monkeypatch.setattr("isaura.manage.DuckDBMinio", FakeDuck)
-  monkeypatch.setattr("isaura.manage.BloomIndex", FakeBloom)
+  monkeypatch.setattr("isaura.read.MinioStore", FakeStore)
+  monkeypatch.setattr("isaura.read.DuckDBMinio", FakeDuck)
+  monkeypatch.setattr("isaura.read.BloomIndex", FakeBloom)
   csv_path = tmp_path / "inputs.csv"
   csv_path.write_text("input\nc1\nc2\n")
   return IsauraReader(
@@ -1489,9 +1493,9 @@ def _local_wide_writer(tmp_path, monkeypatch, ncols=150):
     def ensure_bucket(self, bucket):
       return None
 
-  monkeypatch.setattr("isaura.manage.MinioStore", FakeMinio)
-  monkeypatch.setattr("isaura.manage.fetch_schema_from_github", lambda model_id: {"OutputDimension": ncols})
-  monkeypatch.setattr("isaura.manage.resolve_write_types", lambda model_id, cols: {})
+  monkeypatch.setattr("isaura.write.MinioStore", FakeMinio)
+  monkeypatch.setattr("isaura.write.fetch_schema_from_github", lambda model_id: {"OutputDimension": ncols})
+  monkeypatch.setattr("isaura.write.resolve_write_types", lambda model_id, cols: {})
   return IsauraWriter(input_csv="unused.csv", model_id="eosxxxx", model_version="v1", bucket="bucket")
 
 
@@ -1541,21 +1545,21 @@ class _ErrorStore(LocalStore):
 
 
 def test_p6_bloom_index_missing_files_start_empty(tmp_path):
-  from isaura.base import BloomIndex
+  from isaura.index import BloomIndex
   bi = BloomIndex(LocalStore(str(tmp_path / "s3")), "bucket", "m/v1/tranches", str(tmp_path / "tmp"))
   assert len(bi.sbf) == 0 and bi.index == {}
 
 
 def test_p6_bloom_index_raises_on_server_error(tmp_path):
   from botocore.exceptions import ClientError
-  from isaura.base import BloomIndex
+  from isaura.index import BloomIndex
   with pytest.raises(ClientError):
     BloomIndex(_ErrorStore(str(tmp_path)), "bucket", "m/v1/tranches", str(tmp_path / "tmp"))
 
 
 @pytest.mark.parametrize("name", ["bloom.pkl", "index.json"])
 def test_p6_bloom_index_raises_on_corrupt_file(tmp_path, name):
-  from isaura.base import BloomIndex
+  from isaura.index import BloomIndex
   path = tmp_path / "s3" / "bucket" / "m" / "v1" / "tranches" / name
   path.parent.mkdir(parents=True)
   path.write_bytes(b"\x00 not a pickle or json")
@@ -1564,7 +1568,7 @@ def test_p6_bloom_index_raises_on_corrupt_file(tmp_path, name):
 
 
 def test_p6_download_if_exists_missing_local_dir_is_an_error(tmp_path):
-  from isaura.base import download_if_exists
+  from isaura.storage import download_if_exists
   store = LocalStore(str(tmp_path))
   assert download_if_exists(store, "bucket", "absent.json", str(tmp_path / "x.json")) is False
   (tmp_path / "bucket").mkdir()
@@ -1713,7 +1717,7 @@ class _FailChunkStore(LocalStore):
 
 
 def test_c9_scan_chunk_locations_raises_on_unreadable_chunk(tmp_path):
-  from isaura.base import scan_chunk_locations
+  from isaura.index import scan_chunk_locations
   base = "m/v1/tranches"
   for i, cols in ((1, {"input": ["a", "b"]}), (2, {"input": ["c"]}), (3, {"other": ["x"]})):
     p = tmp_path / f"c{i}.parquet"
@@ -1750,7 +1754,7 @@ def test_s3_flushing_pieces_writes_the_same_file_as_one_frame(tmp_path, ncols):
 def test_s2_access_file_written_in_pieces_matches_one_dump(tmp_path):
   # Saved 50,000 records at a time; the file must match one json.dumps, newest tag winning.
   import json
-  from isaura.base import merge_access_records
+  from isaura.write import merge_access_records
   store, key = LocalStore(str(tmp_path / "s")), "m/v1/tranches/access.json"
   work = tmp_path / "w"
   work.mkdir()

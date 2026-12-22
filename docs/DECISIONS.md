@@ -338,7 +338,13 @@ counter and `close`, which can only create Bloom/data disagreement.
 decide separately: it rewrites stored data, remote included. Add a step (at `push`, or `isaura compact`) that merges small chunks, since K4 adds
 one per write session. Behaviour change: chunk files.
 
-**S8.** *Decided: go, last.* **Split the two large modules** (`base.py` 1,797 lines, `manage.py` 2,341) as in the plan; keep
+**S8.** *Done.* `base.py` (removed) and `manage.py` became `storage.py` (S3/DuckDB access, 392 lines),
+`index.py` (Bloom filter, location index, catalog.json, 519), `write.py` (writer, chunks, 714), `read.py`
+(reader, checker, 742), `transfer.py` (copy, pull, push, 481) and `admin.py` (catalog, stats, remove,
+723). Code moved unchanged by script. `manage.py` only re-exports the public classes, so
+`from isaura.manage import ...` (ersilia, docs/API_AND_CLI_USAGE.md) keeps working; a test checks the
+classes are the same objects. Differs from the plan: two files instead of one `admin.py` (it would be
+~1,160 lines); `const.py` and `parquet.py` keep their names. Was: **Split the two large modules** (`base.py` 1,797 lines, `manage.py` 2,341) as in the plan; keep
 `isaura.manage` importable with the old names (ersilia).
 
 **S9. Approximate search (NNS).** *Done: optional, switched on by setting `ISAURA_NNS_ENDPOINT`*

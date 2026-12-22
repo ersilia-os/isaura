@@ -120,7 +120,7 @@ def s3():
   try:
     if not _ready():
       pytest.fail("MinIO did not become ready")
-    from isaura.base import MinioStore
+    from isaura.storage import MinioStore
 
     store = MinioStore()
     for b in (LOCAL_PUB, LOCAL_PRI):

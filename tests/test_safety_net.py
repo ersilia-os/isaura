@@ -15,10 +15,13 @@ import pandas as pd
 import pytest
 
 from conftest import LOCAL_PRI, LOCAL_PUB, set_project_access
-from isaura.base import BloomIndex, read_index_keys
+from isaura.index import BloomIndex, read_index_keys
 from isaura.const import ACCESS_FILE, CATALOG_FILE
 from isaura.errors import IsauraError
-from isaura.manage import IsauraCopy, IsauraMolRemover, IsauraPush, IsauraReader, IsauraWriter
+from isaura.write import IsauraWriter
+from isaura.read import IsauraReader
+from isaura.transfer import IsauraCopy, IsauraPush
+from isaura.admin import IsauraMolRemover
 from isaura.utils import get_base
 
 NARROW, WIDE = "eosnarw", "eoswide"
@@ -132,10 +135,10 @@ def capture_warnings(monkeypatch):
 
 
 def force_stream(monkeypatch, on):
-  import isaura.manage
+  import isaura.read
 
   if on:
-    monkeypatch.setattr(isaura.manage, "STREAM_PARQUET_THRESHOLD", 1)
+    monkeypatch.setattr(isaura.read, "STREAM_PARQUET_THRESHOLD", 1)
 
 
 def assert_blank_rows(out, rows, query, blanks):
@@ -207,7 +210,7 @@ def test_c3_failed_chunk_download_is_retried_then_fails_the_read(
   project, monkeypatch, model, rows, stream, failures, ok
 ):
   import isaura.stream
-  from isaura.base import MinioStore
+  from isaura.storage import MinioStore
 
   b, v = project["bucket"], project["version"]
   write(model, v, b, rows(range(5)))
@@ -400,7 +403,7 @@ def test_two_pushes_of_different_molecules_keep_both(s3, fake_models, model, row
 @pytest.mark.parametrize("model,rows", KINDS)
 def test_pushes_from_two_machines_keep_both(s3, fake_models, monkeypatch, model, rows):
   """P8: each machine names its chunks uniquely, so the second push cannot overwrite the first."""
-  import isaura.manage
+  import isaura.transfer
 
   v = _unique_version()
   write(model, v, LOCAL_PUB, rows(range(0, 15)))
@@ -408,7 +411,7 @@ def test_pushes_from_two_machines_keep_both(s3, fake_models, monkeypatch, model,
 
   machine2 = "test-machine2-public"
   s3.ensure_bucket(machine2)
-  monkeypatch.setattr(isaura.manage, "PUB", machine2)
+  monkeypatch.setattr(isaura.transfer, "PUB", machine2)
   write(model, v, machine2, rows(range(15, 30)))
   IsauraPush(model, v, machine2).push()
 
@@ -428,7 +431,7 @@ def fail_downloads(monkeypatch, bucket, suffix):
   """Make MinioStore downloads of `bucket/*suffix` fail with a server error (not a 404)."""
   from botocore.exceptions import ClientError
 
-  from isaura.base import MinioStore
+  from isaura.storage import MinioStore
 
   real = MinioStore.download_file
 
@@ -441,7 +444,7 @@ def fail_downloads(monkeypatch, bucket, suffix):
 
 
 def fail_uploads(monkeypatch, suffix):
-  from isaura.base import MinioStore
+  from isaura.storage import MinioStore
 
   real = MinioStore.upload_file
 
@@ -456,7 +459,7 @@ def fail_uploads(monkeypatch, suffix):
 
 def fail_chunk_uploads_from(monkeypatch, n):
   """Fail the n-th chunk file upload of this test and every later one (chunk names are unique, P8)."""
-  from isaura.base import MinioStore
+  from isaura.storage import MinioStore
 
   real, count = MinioStore.upload_file, {"chunks": 0}
 
@@ -512,18 +515,18 @@ def test_p6_push_aborts_when_cloud_bloom_is_unreadable(s3, fake_models, monkeypa
 @pytest.mark.parametrize("model,rows", KINDS)
 def test_p9_bloom_never_claims_rows_whose_chunk_failed_to_upload(project, monkeypatch, model, rows):
   # P9: the first chunk uploads, the second fails; the stored filter may claim the first's molecules only.
-  import isaura.base
-  import isaura.manage
+  import isaura.index
+  import isaura.write
 
   b, v, store = project["bucket"], project["version"], project["store"]
-  monkeypatch.setattr(isaura.base, "CHECKPOINT_EVERY", 3, raising=False)  # old per-register checkpoint
-  monkeypatch.setattr(isaura.manage, "WRITE_INPUT_CHUNK_ROWS", 4)  # one flush per 4 input rows
+  monkeypatch.setattr(isaura.index, "CHECKPOINT_EVERY", 3, raising=False)  # old per-register checkpoint
+  monkeypatch.setattr(isaura.write, "WRITE_INPUT_CHUNK_ROWS", 4)  # one flush per 4 input rows
 
   def calibrate(self, table):  # wide: 4-row chunks of 2-row row groups
     self._calibrated, self.max_rows, self.write_batch_rows = True, 4, 2
     self.pq_wt_kw["row_group_size"] = 2
 
-  monkeypatch.setattr(isaura.base.ChunkState, "_calibrate", calibrate)
+  monkeypatch.setattr(isaura.write.ChunkState, "_calibrate", calibrate)
   everything = [mol(i) for i in range(12)]
   with IsauraWriter(input_csv=None, model_id=model, model_version=v, bucket=b) as w:
     w.max_rows = w.chunk_state.max_rows = 4
@@ -631,7 +634,7 @@ def test_c2_empty_inputs_are_dropped_not_stored_as_text(project, model, rows, ca
 
 # --- Inspect and stats (C16, C12) ---------------------------------------------------------------
 def test_c16_inspect_and_stats_keep_v1_and_v10_apart(project):
-  from isaura.manage import IsauraInspect, IsauraStat
+  from isaura.admin import IsauraInspect, IsauraStat
   b, v = project["bucket"], project["version"]
   write(NARROW, v, b, narrow_rows(range(3)))
   write(NARROW, v + "0", b, narrow_rows(range(3, 9)))  # "v…0" starts with "v…"
@@ -644,7 +647,7 @@ def test_c16_inspect_and_stats_keep_v1_and_v10_apart(project):
 
 
 def _inspect_inputs(bucket, model, version, tmp_path, header, inputs):
-  from isaura.manage import IsauraInspect
+  from isaura.admin import IsauraInspect
   csv_in = tmp_path / "in.csv"
   pd.DataFrame({header: inputs}).to_csv(csv_in, index=False)
   insp = IsauraInspect(model_id=model, model_version=version, project_name=bucket)
@@ -676,12 +679,12 @@ def test_c12_inspect_uses_bloom_filter_like_read(project, tmp_path):
 # --- Pull (C11) ---------------------------------------------------------------------------------
 def pull_from(monkeypatch, src, model, version, dst, inputs, tmp_path):
   """Pull from 'cloud' bucket src into local bucket dst (one MinIO plays both stores)."""
-  import isaura.manage as manage
-  real = manage.IsauraReader
-  monkeypatch.setattr(manage, "IsauraReader", lambda **kw: real(**{**kw, "bucket": src}))
+  import isaura.transfer as transfer
+  real = transfer.IsauraReader
+  monkeypatch.setattr(transfer, "IsauraReader", lambda **kw: real(**{**kw, "bucket": src}))
   csv_in = tmp_path / "pull.csv"
   pd.DataFrame({"input": inputs}).to_csv(csv_in, index=False)
-  with manage.IsauraPull(model, version, dst, str(csv_in)) as p:
+  with transfer.IsauraPull(model, version, dst, str(csv_in)) as p:
     return p.pull()
 
 
@@ -784,7 +787,7 @@ def test_c6_new_model_write_fails_without_github_metadata(project, monkeypatch):
 
 # --- Copy keeps stored types (C8) ---------------------------------------------------------------
 def chunk_type(store, bucket, model, version, col):
-  from isaura.base import stored_schema
+  from isaura.index import stored_schema
 
   return str(stored_schema(store, bucket, get_base(model, version)).field(col).type)
 
@@ -808,7 +811,7 @@ def fail_once(monkeypatch, bucket, suffix):
   """The first upload of `bucket/*suffix` fails with a server error; later uploads succeed."""
   from botocore.exceptions import ClientError
 
-  from isaura.base import MinioStore
+  from isaura.storage import MinioStore
 
   real, hit = MinioStore.upload_file, []
 
@@ -823,14 +826,15 @@ def fail_once(monkeypatch, bucket, suffix):
 
 def small_chunks(monkeypatch):
   """4-row chunks (2-row row groups for wide) so persist flushes while still adding rows."""
-  import isaura.base
+  import isaura.transfer
+  import isaura.write
 
   def calibrate(self, table):
     self._calibrated, self.max_rows, self.write_batch_rows = True, 4, 2
     self.pq_wt_kw["row_group_size"] = 2
 
-  monkeypatch.setattr(isaura.base.ChunkState, "_calibrate", calibrate)
-  monkeypatch.setattr(isaura.base._BaseTransfer, "_chunk_row_limit", lambda self: 4)
+  monkeypatch.setattr(isaura.write.ChunkState, "_calibrate", calibrate)
+  monkeypatch.setattr(isaura.transfer._BaseTransfer, "_chunk_row_limit", lambda self: 4)
 
 
 @pytest.mark.parametrize("model,rows", KINDS)
@@ -896,7 +900,7 @@ def index_locations(store, bucket, model, version, complete=True):
   """{key: (chunk, rg)} in the stored index.sqlite, and the same read back from the chunk files."""
   import sqlite3
 
-  from isaura.base import scan_chunk_locations
+  from isaura.index import scan_chunk_locations
 
   base = get_base(model, version)
   with tempfile.TemporaryDirectory() as d:
@@ -933,16 +937,16 @@ def test_k8_index_lists_every_write_session(project):
 def test_k8_write_completes_a_legacy_index(project, monkeypatch, legacy):
   import functools
 
-  import isaura.base
-  import isaura.manage
+  import isaura.index
+  import isaura.write
 
   b, v, store = project["bucket"], project["version"], project["store"]
   write(WIDE, v, b, wide_rows(range(0, 10)))
   store.client.delete_object(Bucket=b, Key=f"{get_base(WIDE, v)}/index.sqlite")
   if legacy == "partial-index":  # a pre-K8 writer uploads only its own session's keys
     with monkeypatch.context() as m:
-      m.setattr(isaura.base, "build_location_index",  # WriteCore calls it from isaura.base (S2)
-                functools.partial(isaura.base.build_location_index, replace=True))
+      m.setattr(isaura.write, "build_location_index",  # WriteCore calls it from isaura.write (S8)
+                functools.partial(isaura.index.build_location_index, replace=True))
       write(WIDE, v, b, wide_rows(range(10, 20)))
     assert set(index_locations(store, b, WIDE, v, complete=False)[0]) == {mol(i) for i in range(10, 20)}
   write(WIDE, v, b, wide_rows(range(20, 25)))
@@ -1098,9 +1102,9 @@ def test_p5_destroy_project_without_an_answer_aborts(project):
 
 
 def test_r5_missing_canonical_local_bucket_says_start_the_engine(s3, monkeypatch):
-  import isaura.base
+  import isaura.storage
 
-  monkeypatch.setattr(isaura.base, "pub_bucket", "fresh-machine-public")  # never created
+  monkeypatch.setattr(isaura.storage, "pub_bucket", "fresh-machine-public")  # never created
   with pytest.raises(IsauraError) as e:
     s3.require_bucket("fresh-machine-public")
   assert "isaura engine --start" in str(e.value) and "isaura create" not in str(e.value)
@@ -1213,19 +1217,19 @@ def test_r6_delete_prefix_returns_the_confirmed_count(s3):
 def test_r6_destroy_reports_an_incomplete_delete(s3, monkeypatch):
   from click.testing import CliRunner
   from isaura.cli import cli
-  import isaura.base
+  import isaura.storage
 
   b = f"r6-{uuid.uuid4().hex[:8]}"
   s3.ensure_bucket(b)
   s3.client.put_object(Bucket=b, Key="m/v1/f0", Body=b"x")
   s3.client.put_object(Bucket=b, Key="m/v1/f1", Body=b"x")
-  real_init = isaura.base.MinioStore.__init__
+  real_init = isaura.storage.MinioStore.__init__
 
   def init(self, *a, **kw):
     real_init(self, *a, **kw)
     _refuse_one_delete(self, monkeypatch, "m/v1/f1")
 
-  monkeypatch.setattr(isaura.base.MinioStore, "__init__", init)
+  monkeypatch.setattr(isaura.storage.MinioStore, "__init__", init)
   r = CliRunner().invoke(cli, ["destroy", "-pn", b, "-m", "m", "-v", "v1", "--yes"])
   assert r.exit_code != 0 and "Destroy incomplete" in r.output and "✓" not in r.output
 
@@ -1346,7 +1350,7 @@ def test_p12_engine_status_names_the_container_and_spots_the_old_one(monkeypatch
 
 
 def test_p8_chunk_numbers_are_unique_increasing_and_fit_64_bits():
-  from isaura.base import new_chunk_idx
+  from isaura.write import new_chunk_idx
 
   prev, seen = 0, set()
   for _ in range(5000):
@@ -1371,7 +1375,7 @@ def test_r1_library_never_calls_sys_exit():
 
 
 def test_r1_unreachable_store_raises_isaura_error():
-  from isaura.base import MinioStore
+  from isaura.storage import MinioStore
 
   with pytest.raises(IsauraError, match="Cannot reach the store"):
     MinioStore(endpoint="http://127.0.0.1:9", access="x", secret="y")
@@ -1397,8 +1401,8 @@ def distinct_cloud_keys(monkeypatch):
 
 
 def test_r3_private_bucket_uses_the_private_pair(distinct_cloud_keys):
-  from isaura.base import cloud_credentials
-  from isaura.manage import IsauraInspect
+  from isaura.storage import cloud_credentials
+  from isaura.admin import IsauraInspect
 
   assert cloud_credentials("isaura-private")["access"] == "privak"
   assert cloud_credentials("isaura-public")["access"] == "pubak"
@@ -1412,7 +1416,7 @@ def test_r3_private_bucket_uses_the_private_pair(distinct_cloud_keys):
 ])
 def test_r3_missing_cloud_keys_fail_instead_of_using_local_keys(distinct_cloud_keys, monkeypatch, missing, bucket):
   import isaura.const as c
-  from isaura.base import cloud_credentials
+  from isaura.storage import cloud_credentials
 
   monkeypatch.setattr(c, missing, None)
   with pytest.raises(IsauraError, match="isaura configure --remote"):
@@ -1421,7 +1425,7 @@ def test_r3_missing_cloud_keys_fail_instead_of_using_local_keys(distinct_cloud_k
 
 def test_r3_pull_without_cloud_keys_fails_before_contacting_the_cloud(project, monkeypatch, tmp_path):
   import isaura.const as c
-  from isaura.manage import IsauraPull
+  from isaura.transfer import IsauraPull
 
   monkeypatch.setattr(c, "MINIO_CLOUD_AK", None)
   inp = tmp_path / "in.csv"
@@ -1551,7 +1555,7 @@ def test_r2_import_does_not_change_the_environment(tmp_path):
 
 def test_r2_no_built_in_remote_address(monkeypatch):
   import isaura.const as c
-  from isaura.base import cloud_credentials
+  from isaura.storage import cloud_credentials
 
   monkeypatch.setattr(c, "MINIO_ENDPOINT_CLOUD", None)
   with pytest.raises(IsauraError, match="No remote store address"):
@@ -1582,7 +1586,7 @@ def _duck_endpoint(d):
 
 def test_r7_a_second_store_does_not_repoint_the_first():
   """Local reader, then a remote one, then the local one again: it must still query the local store."""
-  from isaura.base import DuckDBMinio
+  from isaura.storage import DuckDBMinio
 
   local = DuckDBMinio(endpoint="http://127.0.0.1:1111", access="ka", secret="sa")
   assert _duck_endpoint(local) == "127.0.0.1:1111"
@@ -1593,7 +1597,7 @@ def test_r7_a_second_store_does_not_repoint_the_first():
 
 def test_r7_same_store_shares_one_connection_and_nothing_opens_until_a_query(monkeypatch):
   import duckdb
-  from isaura.base import DuckDBMinio
+  from isaura.storage import DuckDBMinio
 
   monkeypatch.setattr(DuckDBMinio, "_connections", {})
   opened = []
@@ -1608,7 +1612,7 @@ def test_r7_same_store_shares_one_connection_and_nothing_opens_until_a_query(mon
 @pytest.mark.parametrize("model,rows", [pytest.param(WIDE, wide_rows, id="wide")])
 def test_r7_wide_write_and_read_never_open_a_duckdb_connection(project, monkeypatch, model, rows):
   import duckdb
-  from isaura.base import DuckDBMinio
+  from isaura.storage import DuckDBMinio
 
   monkeypatch.setattr(DuckDBMinio, "_connections", {})
   opened = []
@@ -1627,11 +1631,18 @@ def test_s10_ersilia_imports_still_work():
   from isaura.manage import IsauraChecker, IsauraCopy, IsauraInspect, IsauraReader, IsauraWriter  # noqa: F401
   from isaura.logging import logger as real_logger
   assert logger is real_logger
+  # S8: the old path hands out the same classes as their new modules
+  import isaura.manage, isaura.read, isaura.write, isaura.transfer, isaura.admin
+  for mod, names in [(isaura.read, ["IsauraReader", "IsauraChecker"]), (isaura.write, ["IsauraWriter"]),
+                     (isaura.transfer, ["IsauraCopy", "IsauraPull", "IsauraPush"]),
+                     (isaura.admin, ["IsauraInspect", "IsauraStat", "IsauraMolRemover"])]:
+    for n in names:
+      assert getattr(isaura.manage, n) is getattr(mod, n)
 
 
 # --- S6: IsauraChecker only reads ------------------------------------------------------------------
 def test_s6_checker_answers_seen_and_cannot_register(project):
-  from isaura.manage import IsauraChecker
+  from isaura.read import IsauraChecker
   b, v = project["bucket"], project["version"]
   write(NARROW, v, b, narrow_rows(range(3)))
   with IsauraChecker(bucket=b, model_id=NARROW, model_version=v) as ck:
@@ -1715,7 +1726,7 @@ def test_s9_insert_post_has_a_timeout_when_on(monkeypatch):
 
 # --- S5: one retry policy (boto's) -----------------------------------------------------------------
 def test_s5_failed_upload_is_tried_once_and_named(project, monkeypatch, tmp_path):
-  from isaura.base import MinioStore
+  from isaura.storage import MinioStore
   b, store = project["bucket"], project["store"]
   calls = []
 
@@ -1733,7 +1744,7 @@ def test_s5_failed_upload_is_tried_once_and_named(project, monkeypatch, tmp_path
 
 # --- S4: catalog and stats count and size the same way ---------------------------------------------
 def test_s4_catalog_and_stats_agree_and_fall_back_to_footers(project):
-  from isaura.manage import IsauraInspect, IsauraStat
+  from isaura.admin import IsauraInspect, IsauraStat
   b, v, store = project["bucket"], project["version"], project["store"]
   write(NARROW, v, b, narrow_rows(range(5)))
   write(NARROW, v, b, narrow_rows(range(5, 8)))  # a second write session: a second chunk
@@ -1747,7 +1758,7 @@ def test_s4_catalog_and_stats_agree_and_fall_back_to_footers(project):
 
 
 def test_s4_a_model_id_limits_the_listing(project):
-  from isaura.manage import IsauraInspect
+  from isaura.admin import IsauraInspect
   b, v = project["bucket"], project["version"]
   write(NARROW, v, b, narrow_rows(range(3)))
   assert IsauraInspect(model_id="_", model_version="_").inspect_models(b) == []  # ersilia's call
@@ -1775,7 +1786,7 @@ def test_s1_streamed_ordered_read_matches_the_small_read(project, model, rows, m
   write(model, v, b, rows(range(20, 40)))  # two chunks, so store order differs from input order
   ask = [mol(i) for i in range(39, -1, -3)] + [mol(999), mol(5), mol(5)]
   small = read(model, v, b, ask)
-  monkeypatch.setattr("isaura.manage.STREAM_PARQUET_THRESHOLD", 1)
+  monkeypatch.setattr("isaura.read.STREAM_PARQUET_THRESHOLD", 1)
   big = read(model, v, b, ask)
   pd.testing.assert_frame_equal(big, small)
   assert list(big["input"]) == ask

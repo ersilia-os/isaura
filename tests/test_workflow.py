@@ -79,7 +79,7 @@ def test_2_read(cfg, state):
 def test_3_read_batched(cfg, state):
   if not state.get("wrote"):
     pytest.skip("write did not pass")
-  from isaura.manage import IsauraReader
+  from isaura.read import IsauraReader
 
   reader = IsauraReader(
     model_id=cfg["model"],
@@ -132,7 +132,7 @@ def test_7_destroy_project(cfg, state):
 def test_8_stats_writes_model_sizes(monkeypatch, tmp_path):
   from isaura.cli import cli as isaura_cli
 
-  from isaura.manage import IsauraInspect
+  from isaura.admin import IsauraInspect
 
   class FakeInspect(IsauraInspect):  # real listing and counting (S4), fake storage
     def __init__(self, *args, **kwargs):
@@ -156,9 +156,9 @@ def test_8_stats_writes_model_sizes(monkeypatch, tmp_path):
     def parquet_columns(self, bucket, parquet_key):
       return ["input", "mol_weight"]
 
-  from isaura.base import MinioStore
-  monkeypatch.setattr("isaura.manage.IsauraInspect", FakeInspect)
-  monkeypatch.setattr("isaura.manage.fetch_schema_from_github", lambda mid: {"id": mid})
+  from isaura.storage import MinioStore
+  monkeypatch.setattr("isaura.admin.IsauraInspect", FakeInspect)
+  monkeypatch.setattr("isaura.admin.fetch_schema_from_github", lambda mid: {"id": mid})
   monkeypatch.setattr(MinioStore, "require_bucket", lambda self, b: None)
 
   out_dir = tmp_path / "stats"

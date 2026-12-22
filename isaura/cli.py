@@ -1,16 +1,10 @@
 import contextlib, datetime, os, sys
 import rich_click as click
 import rich_click.rich_click as rc
-from isaura.manage import (
-  IsauraCopy,
-  IsauraMolRemover,
-  IsauraWriter,
-  IsauraReader,
-  IsauraInspect,
-  IsauraPull,
-  IsauraPush,
-  IsauraStat,
-)
+from isaura.read import IsauraReader
+from isaura.write import IsauraWriter
+from isaura.transfer import IsauraCopy, IsauraPull, IsauraPush
+from isaura.admin import IsauraInspect, IsauraMolRemover, IsauraStat
 from isaura.errors import IsauraError
 from isaura.const import DEFAULT_BUCKET_NAME, DEFAULT_PRIVATE_BUCKET_NAME, inspect_table
 from isaura.logging import logger, console
@@ -140,7 +134,7 @@ def create(project_name, access):
   import json
   import tempfile
   from botocore.exceptions import ClientError
-  from isaura.base import MinioStore, bucket_access
+  from isaura.storage import MinioStore, bucket_access
   from isaura.const import (
     MINIO_ENDPOINT, MINIO_LOCAL_AK, MINIO_LOCAL_SK,
     DEFAULT_BUCKET_NAME, DEFAULT_PRIVATE_BUCKET_NAME, ACCESS_FILE,
@@ -208,7 +202,7 @@ def read(input_file, project_name, model, output_file, version, verbose):
     logger.set_verbosity(True)
   _check_model_filename(model, output_file)
   if version is None:
-    from isaura.base import MinioStore
+    from isaura.storage import MinioStore
     from isaura.const import MINIO_ENDPOINT, MINIO_LOCAL_AK, MINIO_LOCAL_SK
     try:
       _store = MinioStore(endpoint=MINIO_ENDPOINT, access=MINIO_LOCAL_AK, secret=MINIO_LOCAL_SK)
@@ -235,7 +229,7 @@ def pull(input_file, project_name, model, version, verbose):
     logger.set_verbosity(True)
   pn = project_name
   if version is None:
-    from isaura.base import MinioStore, cloud_credentials
+    from isaura.storage import MinioStore, cloud_credentials
     creds = cloud_credentials(pn)  # R3: missing keys fail here, with a clear message
     try:
       _store = MinioStore(**creds)
@@ -343,7 +337,7 @@ def destroy(project_name, model, version, yes):
   if model and not version:
     console.print("[red]--version is required when --model-id is set.[/] Example: [bold]-m eos4e40 -v v1[/bold]")
     sys.exit(1)
-  from isaura.base import MinioStore
+  from isaura.storage import MinioStore
   from isaura.const import MINIO_ENDPOINT, MINIO_LOCAL_AK, MINIO_LOCAL_SK
   if not model and project_name in (DEFAULT_BUCKET_NAME, DEFAULT_PRIVATE_BUCKET_NAME):
     console.print(f"[red][bold]{project_name}[/bold] is a reserved bucket and cannot be destroyed.[/] Use [bold]--model-id[/bold] and [bold]--version[/bold] to remove a specific model.")
@@ -403,9 +397,9 @@ def destroy(project_name, model, version, yes):
               help="Query the remote (cloud) store. Default: local MinIO instance.")
 def cmd_inspect(model_id, version, project_name, input_file, output_file, cloud):
   """Check which molecules from an input CSV are already stored for a model."""
-  from isaura.base import MinioStore
+  from isaura.storage import MinioStore
   if cloud:
-    from isaura.base import cloud_credentials
+    from isaura.storage import cloud_credentials
     _store = MinioStore(**cloud_credentials(project_name))
   else:
     from isaura.const import MINIO_ENDPOINT, MINIO_LOCAL_AK, MINIO_LOCAL_SK
@@ -456,7 +450,7 @@ def cmd_inspect_models(project_name, cloud):
       )
     sys.exit(1)  # R9: errors exit non-zero so scripts can detect them
   if cloud:
-    from isaura.base import cloud_credentials
+    from isaura.storage import cloud_credentials
     cloud_credentials(project_name)  # R3: raises (CLI prints, exits 1) if this bucket's keys are missing
   insp = IsauraInspect(cloud=cloud)
   insp._clients(project_name)
@@ -486,7 +480,7 @@ def cmd_inspect_models(project_name, cloud):
 @click.option("--remote", "-r", "cloud", is_flag=True, default=False, help="List projects in the remote store instead of local")
 def info(cloud):
   """List available projects (buckets) in the local or remote store."""
-  from isaura.base import MinioStore, cloud_credentials
+  from isaura.storage import MinioStore, cloud_credentials
   from isaura.const import MINIO_ENDPOINT, MINIO_LOCAL_AK, MINIO_LOCAL_SK
   if cloud:
     c = cloud_credentials("isaura-public")  # R3/R9: missing keys raise; the CLI prints and exits 1
@@ -550,9 +544,9 @@ def info(cloud):
                    "The file is named isaura_stats_<timestamp>.json.")
 def cmd_stats(project_name, cloud, output_dir):
   """Generate a JSON inventory of all models stored in a project bucket."""
-  from isaura.base import MinioStore
+  from isaura.storage import MinioStore
   if cloud:
-    from isaura.base import cloud_credentials
+    from isaura.storage import cloud_credentials
     MinioStore(**cloud_credentials(project_name)).require_bucket(project_name)
   else:
     from isaura.const import MINIO_ENDPOINT, MINIO_LOCAL_AK, MINIO_LOCAL_SK
