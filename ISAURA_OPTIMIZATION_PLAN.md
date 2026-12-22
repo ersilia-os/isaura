@@ -116,7 +116,7 @@ The suite already covers a lot (84 tests, e.g. reorder with duplicates and all-m
 - `const.py` stops writing `~/.isaura/.env` at import and stops overriding shell variables.
 - Dependencies: replace exact pins `pandas==2.3.0` and `psutil==7.0.0` with ranges, so isaura installs cleanly next to ersilia and model environments.
 - Delete `README.old.md`.
-- **Done when:** every module reviewed and its decisions in `docs/DECISIONS.md`; known issues fixed or explained; tests from workstream 1 pass; benchmark unchanged (±5%) apart from bug fixes; no module over ~600 lines.
+- **Done when:** every module reviewed and its decisions in `docs/DECISIONS.md`; known issues fixed or explained; tests from workstream 1 pass; benchmark unchanged (±5%) apart from bug fixes.
 
 ### 3. Write path (L)
 
