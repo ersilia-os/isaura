@@ -1209,3 +1209,33 @@ def test_r6_destroy_reports_an_incomplete_delete(s3, monkeypatch):
   monkeypatch.setattr(isaura.base.MinioStore, "__init__", init)
   r = CliRunner().invoke(cli, ["destroy", "-pn", b, "-m", "m", "-v", "v1", "--yes"])
   assert r.exit_code != 0 and "Destroy incomplete" in r.output and "✓" not in r.output
+
+
+# --- catalog and info exit non-zero on errors (R9) ---------------------------------------------------
+
+
+def _run_cli(*args):
+  from click.testing import CliRunner
+  from isaura.cli import cli
+
+  return CliRunner().invoke(cli, list(args))
+
+
+def test_r9_catalog_errors_exit_non_zero(s3, monkeypatch):
+  assert _run_cli("catalog").exit_code == 1
+  assert _run_cli("catalog", "-pn", "no-such-project-r9").exit_code == 1
+  monkeypatch.setattr("isaura.const.MINIO_CLOUD_AK", "")
+  assert _run_cli("catalog", "-pn", "isaura-public", "--remote").exit_code == 1
+
+
+def test_r9_catalog_of_an_empty_project_is_not_an_error(s3):
+  b = f"r9-{uuid.uuid4().hex[:8]}"
+  s3.ensure_bucket(b)
+  r = _run_cli("catalog", "-pn", b)
+  assert r.exit_code == 0 and "No models found" in r.output
+
+
+def test_r9_info_errors_exit_non_zero(s3, monkeypatch):
+  assert _run_cli("info").exit_code == 0
+  monkeypatch.setattr("isaura.const.MINIO_CLOUD_AK", "")
+  assert _run_cli("info", "--remote").exit_code == 1

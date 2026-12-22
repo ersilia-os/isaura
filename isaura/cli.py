@@ -481,7 +481,7 @@ def cmd_inspect_models(project_name, cloud):
         "Run [bold]isaura info[/bold] to see available local projects, "
         "then re-run with [bold]-pn <project>[/bold]."
       )
-    return
+    sys.exit(1)  # R9: errors exit non-zero so scripts can detect them
   if cloud:
     from isaura.const import MINIO_CLOUD_AK
     if not MINIO_CLOUD_AK:
@@ -489,7 +489,7 @@ def cmd_inspect_models(project_name, cloud):
         "[yellow]No remote credentials configured.[/] "
         "Run [bold]isaura configure --remote[/bold] first."
       )
-      return
+      sys.exit(1)
   insp = IsauraInspect(cloud=cloud)
   insp._clients(project_name)
   try:
@@ -506,7 +506,7 @@ def cmd_inspect_models(project_name, cloud):
       console.print(f"[red]Could not connect to {target}.[/]" + ("" if cloud else " Is Docker running? Try [bold]isaura engine --start[/bold]."))
     else:
       console.print(f"[red]Catalog fetch failed:[/] {msg}")
-    return
+    sys.exit(1)
   if not rows:
     console.print(f"[yellow]No models found in {project_name}[/]")
     return
@@ -527,7 +527,7 @@ def info(cloud):
   if cloud:
     if not MINIO_CLOUD_AK:
       console.print("[yellow]No cloud credentials configured.[/] Run [bold]isaura configure --remote[/bold] first.")
-      return
+      sys.exit(1)  # R9
     endpoint, access, secret = MINIO_ENDPOINT_CLOUD, MINIO_CLOUD_AK, MINIO_CLOUD_SK
     title = "Remote projects"
   else:
@@ -538,7 +538,7 @@ def info(cloud):
   except SystemExit:
     target = "remote store" if cloud else "local MinIO"
     console.print(f"[red]Could not connect to {target}.[/]" + ("" if cloud else " Is Docker running? Try [bold]isaura engine --start[/bold]."))
-    return
+    sys.exit(1)
   buckets = store.client.list_buckets().get("Buckets", [])
   if not buckets:
     console.print(f"[yellow]No projects found in {title.lower()}.[/]")

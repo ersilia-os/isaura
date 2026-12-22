@@ -269,7 +269,9 @@ loguru sink in the process; errors are logged as `logger.error(e)`, so traceback
 colours are forced even when piped. **Change:** add only isaura's own sink; log exceptions with
 tracebacks; detect terminals.
 
-**R9. `catalog` and `info` report errors with exit code 0.** *Proposed.* Scripts cannot detect failure.
+**R9. `catalog` and `info` report errors with exit code 0.** *Done* (December 2026: missing project
+name, missing remote credentials, unknown project, bad credentials and no connection exit 1; "no
+models/projects found" stays 0; tests `test_r9_*`). Scripts could not detect failure.
 
 **R10. Temporary directories leak after a crash or kill.** *Proposed.* **Change:** remove stale
 `isaura_*` directories at start-up.

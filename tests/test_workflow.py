@@ -254,8 +254,9 @@ class TestDestroyNegative:
 
 class TestCatalogNegative:
   def test_catalog_missing_project_name(self):
-    """catalog without --project-name must print an error and exit cleanly (rc=0 with message)."""
+    """catalog without --project-name must print an error and exit non-zero (R9)."""
     r = subprocess.run(["isaura", "catalog"], capture_output=True, text=True)
+    assert r.returncode != 0
     combined = r.stdout + r.stderr
     assert "project" in combined.lower(), "Expected a helpful message about missing project name"
 
