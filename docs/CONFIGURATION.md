@@ -17,7 +17,7 @@ Every setting is named `ISAURA_<NAME>`. A value that cannot be read (for example
 > - in `~/.isaura/.env` they are read silently; `isaura configure` writes the new names, plus the old
 >   ones under a comment so an older isaura sharing the file keeps working;
 > - in the shell they work with a warning that names the new setting. The generic old names
->   `BATCH`, `TIMEOUT`, `FLUSH_EVERY`, `COLLECTION` and `STORE_DIRECTORY` are no longer read from the
+>   `BATCH`, `TIMEOUT`, `FLUSH_EVERY` and `STORE_DIRECTORY` are no longer read from the
 >   shell, since other programs use them too.
 
 ---

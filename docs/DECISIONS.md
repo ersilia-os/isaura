@@ -375,7 +375,7 @@ none of it. "Dead" means nothing calls it; unless stated, removing it changes no
 - D12. The hidden, ignored `stats --isaura-dir`. Only someone typing `-d` notices ("no such option").
 - D13. "csv/h5" in the `read -o` help: h5 was never supported.
 
-**C. Settings.** *Decided: go.*
+**C. Settings.** *Done.*
 - D14. `ISAURA_COLLECTION`, `ISAURA_IMMUTABLE_CHUNK_COLS_THRESHOLD`, `ISAURA_WIDE_READ_SLICE` (nothing
   reads them).
 

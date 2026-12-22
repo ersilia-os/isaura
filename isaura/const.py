@@ -22,7 +22,7 @@ def write_private_file(path, text):
 ENV_FILE = Path.home() / ".isaura" / ".env"
 PREFIX = "ISAURA_"
 RENAMED = {"STORE_DIRECTORY": "ISAURA_TEMP_DIR"}  # old name -> new name, when not PREFIX + old
-NO_SHELL_FALLBACK = {"BATCH", "TIMEOUT", "FLUSH_EVERY", "COLLECTION", "STORE_DIRECTORY"}  # too generic
+NO_SHELL_FALLBACK = {"BATCH", "TIMEOUT", "FLUSH_EVERY", "STORE_DIRECTORY"}  # too generic
 DEPRECATED_SHELL_NAMES = []  # old names read from the shell, for the warning below
 
 
@@ -130,7 +130,6 @@ METADATA_YML = "metadata.yml"
 # Authoritative per-column output types: name,type,direction,description
 RUN_COLUMNS_FILE = "model/framework/columns/run_columns.csv"  # layout: fixed (R2)
 
-COLLECTION = _str("COLLECTION", "eos3b5e")
 MINIO_ENDPOINT = _str("MINIO_ENDPOINT", "http://127.0.0.1:9000")
 TIMEOUT = _int("TIMEOUT", 3600)
 MINIO_ENDPOINT_CLOUD = _str("MINIO_ENDPOINT_CLOUD")  # no built-in address: set by isaura configure --remote
@@ -149,7 +148,6 @@ STORE_DIRECTORY = _str("STORE_DIRECTORY", os.path.join(Path.home(), "isaura", "i
 # Wide-model chunk size. 10k rows keeps per-chunk RAM bounded (e.g. 10k x 3200
 # float64 cols ~= 250MB vs ~2.5GB at 100k), which the read/pull path relies on.
 MAX_ROWS_PER_FILE = _int("MAX_ROWS_PER_FILE", 10000)
-IMMUTABLE_CHUNK_COLS_THRESHOLD = _int("IMMUTABLE_CHUNK_COLS_THRESHOLD", 128)
 WIDE_OUTPUT_DIM_THRESHOLD = 100  # layout: decides how a model is stored, so fixed (R2)
 
 DEFAULT_WRITE_BATCH_ROWS = _int("DEFAULT_WRITE_BATCH_ROWS", 100000)
@@ -208,8 +206,6 @@ WIDE_READ_BATCH_ROWS_MAX = _int("WIDE_READ_BATCH_ROWS_MAX", 40000)
 # stored as text (e.g. eos4u6p, 3200 string cols) has a huge bytes/row, so the
 # stream auto-shrinks its batches; correctly-typed numeric models are unaffected.
 WIDE_READ_TARGET_BYTES = _int("WIDE_READ_TARGET_BYTES", 128 * 1024 * 1024)
-
-WIDE_READ_SLICE = _int("WIDE_READ_SLICE", 2000)
 
 # Memory-bounded ordered wide-read reorder (external bucket-sort). Rows are
 # scattered to on-disk "bucket" parquet files keyed by input position, then

@@ -60,7 +60,6 @@ from isaura.helpers import (
 from isaura.const import (
   INDEX_SQLITE_FILE,
   INDEX_FORMAT,
-  WIDE_READ_SLICE,
   WIDE_REORDER_BUCKET_ROWS,
   WIDE_REORDER_MAX_OPEN_BUCKETS,
   WIDE_REORDER_MIN_FREE_MB,
