@@ -1288,7 +1288,6 @@ class ChunkState:
       start += take
 
 
-TrancheState = ChunkState
 
 
 class _SinkWriter:
@@ -1542,7 +1541,7 @@ class _BaseTransfer:
     self.model_id = model_id
     self.model_version = model_version
     self.bucket = bucket
-    self.tranches = get_base(model_id, model_version)
+    self.base = get_base(model_id, model_version)
     self.collection = get_coll(self.model_id, self.model_version)
     self.store = MinioStore()
     self.store.require_bucket(self.bucket)
@@ -1566,7 +1565,7 @@ class _BaseTransfer:
     """Output columns of this model (catalog.json, else GitHub, else a stored chunk), cached."""
     if self._output_dimension is None:
       self._output_dimension = resolve_output_dimension(
-        self.store, self.bucket, self.tranches, self.tmpdir, lambda: fetch_schema_from_github(self.model_id)
+        self.store, self.bucket, self.base, self.tmpdir, lambda: fetch_schema_from_github(self.model_id)
       )
     return self._output_dimension
 
@@ -1591,7 +1590,7 @@ class _BaseTransfer:
         Tuple of (local_path, metadata_dict), or None on failure.
     """
     local = os.path.join(self.tmpdir, ACCESS_FILE)
-    acc = get_acc_key(self.tranches)
+    acc = get_acc_key(self.base)
     try:
       if self._download_if_exists(acc, local):
         with open(local, "r", encoding="utf-8") as f:
@@ -1621,13 +1620,13 @@ class _BaseTransfer:
     source = None
     try:
       if n is not None and n >= STREAM_PARQUET_THRESHOLD:
-        prefix = hive_prefix(self.tranches) + "/"
+        prefix = hive_prefix(self.base) + "/"
         logger.debug(f"[select_rows_batched] streaming mode n={n} bucket={self.bucket} prefix={prefix}")
         source = stream_parquet_filtered(
           self.store, self.bucket, prefix, wanted, header=input_col, batch_size=batch_size
         )
       else:
-        files = list_parquet_keys(self.store, self.bucket, self.tranches)
+        files = list_parquet_keys(self.store, self.bucket, self.base)
         logger.debug(
           f"[select_rows_batched] duckdb mode n={n} bucket={self.bucket} files={(len(files) if isinstance(files, list) else files)}"
         )
@@ -1727,7 +1726,7 @@ class _BaseTransfer:
     logger.info(f"[copy] inputs={len(all_wanted)} rss={rss_mb():.0f}MB")
     has_priv = any((v == "priv" for v in route.values()))
     has_pub = any((v == "pub" for v in route.values()))
-    schema = stored_schema(self.store, self.bucket, self.tranches)
+    schema = stored_schema(self.store, self.bucket, self.base)
     w_priv = (
       _SinkWriter(
         self.store,

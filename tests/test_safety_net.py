@@ -1504,7 +1504,7 @@ def test_r2_new_names_and_shell_wins_over_the_file(tmp_path):
 
 def test_r2_old_names_in_the_file_still_work_silently(tmp_path):
   rc, v, out = _settings(tmp_path, env_file="MINIO_ENDPOINT=http://old:3\nSTORE_DIRECTORY=/tmp/x\n",
-                         expr="[c.MINIO_ENDPOINT, c.STORE_DIRECTORY]")
+                         expr="[c.MINIO_ENDPOINT, c.TEMP_DIR]")
   assert rc == 0 and v == ["http://old:3", "/tmp/x"] and "Old isaura setting names" not in out
 
 
@@ -1522,7 +1522,7 @@ def test_r2_new_name_wins_over_old_name(tmp_path):
 
 def test_r2_unrelated_generic_variables_are_ignored(tmp_path):
   rc, v, out = _settings(tmp_path, shell={"BATCH": "small", "TIMEOUT": "soon", "STORE_DIRECTORY": "/elsewhere"},
-                         expr="[c.BATCH, c.TIMEOUT, c.STORE_DIRECTORY.endswith('isaura-temp')]")
+                         expr="[c.BATCH, c.TIMEOUT, c.TEMP_DIR.endswith('isaura-temp')]")
   assert rc == 0 and v == [10000, 3600, True] and "Old isaura setting names" not in out
 
 

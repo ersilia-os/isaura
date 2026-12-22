@@ -346,7 +346,7 @@ Without the setting, nothing is posted and `approximate=True` raises a clear err
 **S10. Imports.** *Done.* `isaura.helpers.logger` stays (ersilia). `helpers.py` star-imports `const` and `utils` and re-exports from eight modules under
 `noqa`, which hides dead code from ruff. Internal modules import from the real module.
 
-**S11. Naming.** *Decided: go.* Names in the code only: the `tranches/` storage folder and the dummy
+**S11. Naming.** *Done.* Names in the code only: the `tranches/` storage folder and the dummy
 `[1,1]` values in `index.json` stay (older isaura versions may read them). `self.access_key` is the `access.json` object key while the `access_key` parameter is a
 credential; `STORE_DIRECTORY` is the temp directory; `secrete`; `writter`; tranche leftovers
 (`TrancheState`, `tranches`, dummy `rc=(1,1)` coordinates).

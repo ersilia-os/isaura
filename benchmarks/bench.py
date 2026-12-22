@@ -579,7 +579,9 @@ def _child(spec, result_path):
     op, mid, ver, bucket = spec["op"], spec["model"], spec["version"], spec["bucket"]
     remote_kw = {}
     if spec["target"] in ("cloud", "remote"):
-      remote_kw = {"endpoint": os.environ["MINIO_ENDPOINT_CLOUD"], "access_key": os.environ["MINIO_CLOUD_AK"], "secrete": os.environ["MINIO_CLOUD_SK"]}
+      import inspect  # the keyword was "secrete" before S11; keep both so older code still benches
+      sk = "secret" if "secret" in inspect.signature(IsauraReader).parameters else "secrete"
+      remote_kw = {"endpoint": os.environ["MINIO_ENDPOINT_CLOUD"], "access_key": os.environ["MINIO_CLOUD_AK"], sk: os.environ["MINIO_CLOUD_SK"]}
     # Inputs that a caller would already hold in memory are loaded before the clock starts.
     df = pd.read_csv(spec["input"]) if op in ("read_api", "write_batches") else None
     out = None

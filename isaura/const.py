@@ -143,7 +143,7 @@ MINIO_PRIV_CLOUD_AK = _str("MINIO_PRIV_CLOUD_AK")
 MINIO_PRIV_CLOUD_SK = _str("MINIO_PRIV_CLOUD_SK")
 
 # Temp folder (ISAURA_TEMP_DIR); created on first use by utils.make_temp, not at import.
-STORE_DIRECTORY = _str("STORE_DIRECTORY", os.path.join(Path.home(), "isaura", "isaura-temp"))
+TEMP_DIR = _str("STORE_DIRECTORY", os.path.join(Path.home(), "isaura", "isaura-temp"))  # setting: ISAURA_TEMP_DIR
 
 # Wide-model chunk size. 10k rows keeps per-chunk RAM bounded (e.g. 10k x 3200
 # float64 cols ~= 250MB vs ~2.5GB at 100k), which the read/pull path relies on.

@@ -11,7 +11,7 @@ import time
 import weakref
 
 from isaura.const import (
-  ACCESS_FILE, INDEX_FILE, STORE_DIRECTORY,
+  ACCESS_FILE, INDEX_FILE, TEMP_DIR,
 )
 from isaura.logging import logger
 
@@ -130,7 +130,7 @@ def sweep_stale_temp_dirs(directory=None, now=None):
 
   A folder named with its creator's process id is removed only when that process is gone;
   a folder from an older version (no id) only when nothing in it changed for 24 hours."""
-  directory = directory or STORE_DIRECTORY
+  directory = directory or TEMP_DIR
   now = now or time.time()
   removed, freed = 0, 0
   try:
@@ -157,7 +157,7 @@ def sweep_stale_temp_dirs(directory=None, now=None):
 
 
 def make_temp(pref):
-  """Create a uniquely named temporary directory inside STORE_DIRECTORY and track it for cleanup.
+  """Create a uniquely named temporary directory inside TEMP_DIR and track it for cleanup.
 
   The name carries this process id, so a later run can tell a crashed run's leftovers from a
   folder still in use. The first call in a process removes such leftovers (R10).
@@ -169,13 +169,13 @@ def make_temp(pref):
       Absolute path to the created directory.
   """
   global _STALE_SWEPT
-  os.makedirs(STORE_DIRECTORY, exist_ok=True)
+  os.makedirs(TEMP_DIR, exist_ok=True)
   if not _STALE_SWEPT:
     _STALE_SWEPT = True
     n, freed = sweep_stale_temp_dirs()
     if n:
       logger.info(f"Removed {n} leftover temporary folder(s) from earlier runs ({freed / 1024**2:,.0f} MB).")
-  path = tempfile.mkdtemp(prefix=f"{pref}p{os.getpid()}_", dir=STORE_DIRECTORY)
+  path = tempfile.mkdtemp(prefix=f"{pref}p{os.getpid()}_", dir=TEMP_DIR)
   with _TEMP_DIRS_LOCK:
     _TEMP_DIRS.add(path)
   return path

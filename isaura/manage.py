@@ -13,7 +13,7 @@ from rich.progress import (
   TimeRemainingColumn,
 )
 from isaura.errors import IsauraError
-from isaura.base import cloud_credentials, _BaseTransfer, BloomIndex, TrancheState, LocationSink, PendingKeys, molecule_keys, bucket_access, download_if_exists, build_location_index, drop_repeated_keys, scan_chunk_locations, read_complete_keys, MinioStore, DuckDBMinio, _S3RangeFile, upload_catalog_json, read_catalog, resolve_output_dimension, stored_columns, stored_schema
+from isaura.base import cloud_credentials, _BaseTransfer, BloomIndex, ChunkState, LocationSink, PendingKeys, molecule_keys, bucket_access, download_if_exists, build_location_index, drop_repeated_keys, scan_chunk_locations, read_complete_keys, MinioStore, DuckDBMinio, _S3RangeFile, upload_catalog_json, read_catalog, resolve_output_dimension, stored_columns, stored_schema
 from isaura.const import (
   ACCESS_FILE, BLOOM_FILENAME, CATALOG_FILE, CHECKPOINT_EVERY, INDEX_FILE, STREAM_PARQUET_THRESHOLD,
   DEFAULT_BUCKET_NAME as PUB, DEFAULT_PRIVATE_BUCKET_NAME as PRI, INPUT_C, MINIO_ENDPOINT_CLOUD,
@@ -133,7 +133,7 @@ class IsauraWriter:
       bucket: Target MinIO bucket. Defaults to the public bucket.
       endpoint: MinIO endpoint URL. Defaults to local MinIO.
       access_key: MinIO access key.
-      secrete: MinIO secret key.
+      secret: MinIO secret key.
   """
 
   def __init__(
@@ -144,7 +144,7 @@ class IsauraWriter:
     bucket=None,
     endpoint=None,
     access_key=None,
-    secrete=None,
+    secret=None,
   ):
     self.input_csv = input_csv
     self.model_id = model_id
@@ -158,10 +158,10 @@ class IsauraWriter:
       )
     self.bucket = bucket
     self.base_prefix = get_base(self.model_id, model_version)
-    self.access_key = get_acc_key(self.base_prefix)
-    self.store = MinioStore(endpoint=endpoint, access=access_key, secret=secrete)
+    self.access_json_key = get_acc_key(self.base_prefix)
+    self.store = MinioStore(endpoint=endpoint, access=access_key, secret=secret)
     self.store.require_bucket(self.bucket)
-    self.tmpdir = make_temp("isaura_writter_")
+    self.tmpdir = make_temp("isaura_writer_")
     bind_temp_dirs(self, self.tmpdir)
     # C6: a stored model keeps its recorded layout; a new one needs GitHub metadata (a failed fetch raises).
     self.output_dimension = resolve_output_dimension(
@@ -181,7 +181,7 @@ class IsauraWriter:
       bloom_filename=BLOOM_FILENAME,
       load_index=not is_wide(self.output_dimension),
     )
-    self.chunk_state = TrancheState(
+    self.chunk_state = ChunkState(
       self.store,
       self.bucket,
       self.base_prefix,
@@ -222,7 +222,7 @@ class IsauraWriter:
     """Download and parse the existing access metadata file, or return None if absent (P6: other errors raise)."""
     local = os.path.join(self.tmpdir, f"{uuid.uuid4().hex}.json")
     try:
-      if not download_if_exists(self.store, self.bucket, self.access_key, local):
+      if not download_if_exists(self.store, self.bucket, self.access_json_key, local):
         return None
       with open(local, "r", encoding="utf-8") as f:
         return json.load(f)
@@ -405,7 +405,7 @@ class IsauraReader:
       bucket: Source MinIO bucket. Defaults to the public bucket.
       endpoint: MinIO endpoint URL.
       access_key: MinIO access key.
-      secrete: MinIO secret key.
+      secret: MinIO secret key.
   """
 
   def __init__(
@@ -417,7 +417,7 @@ class IsauraReader:
     bucket=None,
     endpoint=None,
     access_key=None,
-    secrete=None,
+    secret=None,
   ):
     self.model_id = model_id
     self.model_version = model_version
@@ -431,9 +431,9 @@ class IsauraReader:
     self.index_key = get_idx_key(self.base)
     self.tmpdir = make_temp("isaura_reader_")
     bind_temp_dirs(self, self.tmpdir)
-    self.store = MinioStore(endpoint=self.endpoint, access=access_key, secret=secrete)
+    self.store = MinioStore(endpoint=self.endpoint, access=access_key, secret=secret)
     self.store.require_bucket(self.bucket)
-    self.duck = DuckDBMinio(endpoint=self.endpoint, access=access_key, secret=secrete)
+    self.duck = DuckDBMinio(endpoint=self.endpoint, access=access_key, secret=secret)
     self.bi = BloomIndex(
       self.store,
       self.bucket,
@@ -1067,7 +1067,7 @@ def _rename_col(batches, src, dst):
 
 def _reader_creds(c):
   """cloud_credentials() as IsauraReader keyword arguments."""
-  return {"endpoint": c["endpoint"], "access_key": c["access"], "secrete": c["secret"]}
+  return {"endpoint": c["endpoint"], "access_key": c["access"], "secret": c["secret"]}
 
 
 class IsauraCopy(_BaseTransfer):

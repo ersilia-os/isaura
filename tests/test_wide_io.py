@@ -6,7 +6,7 @@ import pytest
 pq = pytest.importorskip("pyarrow.parquet")
 pa = pytest.importorskip("pyarrow")
 
-from isaura.base import TrancheState, _BaseTransfer, LocationSink, build_location_index
+from isaura.base import ChunkState, _BaseTransfer, LocationSink, build_location_index
 from isaura.const import MAX_ROWS, MAX_ROWS_PER_FILE
 from isaura.parquet import chunk_row_limit
 from isaura.stream import stream_parquet_filtered_ordered
@@ -52,7 +52,7 @@ def _chunk_files(tmp_path):
 
 def test_tranche_flush_handles_wide_rows_without_full_frame(tmp_path):
   store = LocalStore(str(tmp_path))
-  tranche = TrancheState(store, "bucket", "model/v1/tranches", str(tmp_path), 4)
+  tranche = ChunkState(store, "bucket", "model/v1/tranches", str(tmp_path), 4)
   rows = []
   for i in range(6):
     row: dict[str, object] = {"input": f"s{i}"}
@@ -76,7 +76,7 @@ def test_tranche_flush_handles_wide_rows_without_full_frame(tmp_path):
 
 def test_tranche_flush_df_handles_wide_rows_with_immutable_chunks(tmp_path):
   store = LocalStore(str(tmp_path))
-  tranche = TrancheState(store, "bucket", "model/v1/tranches", str(tmp_path), 4)
+  tranche = ChunkState(store, "bucket", "model/v1/tranches", str(tmp_path), 4)
   rows = []
   for i in range(6):
     row: dict[str, object] = {"input": f"s{i}"}
@@ -101,7 +101,7 @@ def test_tranche_flush_df_handles_wide_rows_with_immutable_chunks(tmp_path):
 
 def test_tranche_flush_supports_heterogeneous_column_types(tmp_path):
   store = LocalStore(str(tmp_path))
-  tranche = TrancheState(store, "bucket", "model/v1/tranches", str(tmp_path), 10)
+  tranche = ChunkState(store, "bucket", "model/v1/tranches", str(tmp_path), 10)
   rows = [
     {
       "input": "a",
@@ -156,7 +156,7 @@ def test_wide_chunk_writes_full_chunks_then_one_partial(tmp_path):
   # separate flushes must ACCUMULATE into full chunks, not each be abandoned as
   # its own tiny partial (the pre-W3 ensure()-resets-open bug -> ~2x files).
   store = LocalStore(str(tmp_path))
-  tranche = TrancheState(
+  tranche = ChunkState(
     store, "bucket", "model/v1/tranches", str(tmp_path), 999999, output_dimension=150
   )
   tranche._calibrated = True  # pin file_rows deterministically; skip byte calibration
@@ -180,7 +180,7 @@ def test_wide_chunk_calibrates_chunk_size_from_bytes(tmp_path, monkeypatch):
   monkeypatch.setattr("isaura.base.WIDE_TARGET_FILE_BYTES", 200_000)
   monkeypatch.setattr("isaura.base.WIDE_TARGET_ROWGROUP_BYTES", 50_000)
   store = LocalStore(str(tmp_path))
-  tranche = TrancheState(
+  tranche = ChunkState(
     store, "bucket", "model/v1/tranches", str(tmp_path), 999999, output_dimension=150
   )
   cols = ["input"] + [f"d{j}" for j in range(150)]
@@ -222,7 +222,7 @@ def test_wide_chunk_row_groups_coalesced_to_target(tmp_path, monkeypatch):
   monkeypatch.setattr("isaura.base.WIDE_TARGET_FILE_BYTES", 400_000)
   monkeypatch.setattr("isaura.base.WIDE_TARGET_ROWGROUP_BYTES", 100_000)
   store = LocalStore(str(tmp_path))
-  tranche = TrancheState(
+  tranche = ChunkState(
     store, "bucket", "model/v1/tranches", str(tmp_path), 999999, output_dimension=150
   )
   cols = ["input"] + [f"d{j}" for j in range(150)]
@@ -247,7 +247,7 @@ def test_wide_loc_capture_matches_actual_layout(tmp_path, monkeypatch):
   monkeypatch.setattr("isaura.base.WIDE_TARGET_FILE_BYTES", 400_000)
   monkeypatch.setattr("isaura.base.WIDE_TARGET_ROWGROUP_BYTES", 100_000)
   store = LocalStore(str(tmp_path))
-  tranche = TrancheState(
+  tranche = ChunkState(
     store, "bucket", "model/v1/tranches", str(tmp_path), 999999, output_dimension=150
   )
   loc_path = os.path.join(str(tmp_path), "loc.sqlite")
@@ -281,7 +281,7 @@ def test_wide_loc_capture_guard_rejects_unaligned_write(tmp_path):
   # A mislocated key returns a silent blank row on read (the full-scan fallback only fires
   # on keys fully ABSENT), so a non-final write off a row-group boundary must fail loud.
   store = LocalStore(str(tmp_path))
-  tranche = TrancheState(
+  tranche = ChunkState(
     store, "bucket", "model/v1/tranches", str(tmp_path), 999999, output_dimension=150
   )
   tranche.loc_sink = LocationSink(os.path.join(str(tmp_path), "loc.sqlite"))
@@ -299,7 +299,7 @@ def test_wide_location_index_built_and_uploaded(tmp_path, monkeypatch):
   monkeypatch.setattr("isaura.base.WIDE_TARGET_ROWGROUP_BYTES", 100_000)
   store = LocalStore(str(tmp_path))
   base = "model/v1/tranches"
-  tranche = TrancheState(store, "bucket", base, str(tmp_path), 999999, output_dimension=150)
+  tranche = ChunkState(store, "bucket", base, str(tmp_path), 999999, output_dimension=150)
   tranche.loc_sink = LocationSink(os.path.join(str(tmp_path), "loc.sqlite"))
   cols = ["input"] + [f"d{j}" for j in range(150)]
   n = 400
@@ -346,7 +346,7 @@ def _build_wide_store_with_index(tmp_path, monkeypatch, n=400, ncols=150):
   monkeypatch.setattr("isaura.base.WIDE_TARGET_ROWGROUP_BYTES", 50_000)
   store = LocalStore(str(tmp_path))
   base = "model/v1/tranches"
-  tr = TrancheState(store, "bucket", base, str(tmp_path), 999999, output_dimension=ncols)
+  tr = ChunkState(store, "bucket", base, str(tmp_path), 999999, output_dimension=ncols)
   tr.loc_sink = LocationSink(os.path.join(str(tmp_path), "loc.sqlite"))
   cols = ["input"] + [f"d{j}" for j in range(ncols)]
   for start in range(n):
@@ -478,7 +478,7 @@ def test_push_and_inspect_see_every_key_when_index_is_partial(tmp_path, monkeypa
   store, base = _build_wide_store_with_index(tmp_path, monkeypatch, n=200)
   s2 = tmp_path / "session2"
   s2.mkdir()
-  tr = TrancheState(store, "bucket", base, str(s2), 999999, output_dimension=150)
+  tr = ChunkState(store, "bucket", base, str(s2), 999999, output_dimension=150)
   tr.loc_sink = LocationSink(str(s2 / "loc.sqlite"))
   tr.flush(_wide_chunk_rows(50, start=200), ["input"] + [f"d{j}" for j in range(150)])
   tr.finalize_chunks()
@@ -1178,7 +1178,7 @@ def test_writer_uses_small_chunks_for_wide_models(monkeypatch):
 
   monkeypatch.setattr("isaura.manage.MinioStore", FakeStore)
   monkeypatch.setattr("isaura.manage.BloomIndex", FakeBloom)
-  monkeypatch.setattr("isaura.manage.TrancheState", FakeChunkState)
+  monkeypatch.setattr("isaura.manage.ChunkState", FakeChunkState)
   monkeypatch.setattr("isaura.manage.fetch_schema_from_github", lambda model_id: {"OutputDimension": 150})
 
   writer = IsauraWriter(input_csv="unused.csv", model_id="m", model_version="v1", bucket="bucket")
@@ -1234,7 +1234,7 @@ def test_writer_buffers_raw_rows_until_flush(monkeypatch):
 
   monkeypatch.setattr("isaura.manage.MinioStore", FakeStore)
   monkeypatch.setattr("isaura.manage.BloomIndex", FakeBloom)
-  monkeypatch.setattr("isaura.manage.TrancheState", FakeChunkState)
+  monkeypatch.setattr("isaura.manage.ChunkState", FakeChunkState)
   monkeypatch.setattr("isaura.manage.fetch_schema_from_github", lambda model_id: {"OutputDimension": 10})
   monkeypatch.setattr("isaura.manage.resolve_write_types", lambda model_id, cols: {})  # C7: no GitHub
 
@@ -1574,7 +1574,7 @@ def test_wide_locations_recomputed_for_new_wanted(tmp_path, monkeypatch):
 
 
 def _local_wide_writer(tmp_path, monkeypatch, ncols=150):
-  # Real IsauraWriter/TrancheState/BloomIndex on a local fake store (no MinIO, no GitHub).
+  # Real IsauraWriter/ChunkState/BloomIndex on a local fake store (no MinIO, no GitHub).
   class FakeMinio(LocalStore):
     def __init__(self, *args, **kwargs):
       super().__init__(str(tmp_path / "store"))
