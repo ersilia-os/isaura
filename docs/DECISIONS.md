@@ -41,10 +41,13 @@ change ersilia, not isaura).
 or `index.sqlite` (wide). The Bloom filter cannot list or delete keys; remove, push merge, count and
 inspect need the exact list.
 
-**K8. Each write session's `index.sqlite` holds only that session's molecules.** *Done* (writes, persist and pull merge their rows into the stored index.sqlite; a model without one, or with a pre-K8 partial one, gets its older chunks scanned in once; tests test_k8_*). (December 2026): each write adds its molecules to the existing index. By design
-([base.py:573](../isaura/base.py#L573)): readers fall back to a full scan when a key is missing.
-`push` and `inspect` were fixed for it in 2.4.4. Decide whether to keep this or merge the index on
-every write (costs a download per write; saves full scans later). Merging on every write removes the class of bugs behind the 2.4.4 push fix. Measure the cost in workstream 3.
+**K8. `index.sqlite` lists every stored molecule.** *Done* (bee178f, December 2026). Until then each write
+session uploaded an `index.sqlite` holding only its own molecules
+([base.py:573](../isaura/base.py#L573)), readers fell back to a full scan for the rest, and `push` and
+`inspect` had to be fixed for it in 2.4.4. Now writes, persist and pull merge their rows into the
+stored index; a model without one, or with a pre-K8 partial one, gets its older chunks scanned in once.
+This removes the class of bugs behind the 2.4.4 push fix. Cost: one index download per write; measure
+it in workstream 3. Tests `test_k8_*`.
 
 **K9. Bloom filter false-positive rate 1e-14.** *Decided.* A false positive silently skips a write, so
 a very low rate is worth the size (about 27 MB at 1.35 M molecules).
@@ -71,7 +74,7 @@ a temporary file rebuilt from scratch on failure.
 
 ## 2. Privacy and data safety (fix first)
 
-**P1. `persist` copied the full list of private molecules into the public bucket.** *Done* (each bucket now gets only its own tags, merged with the tags already there; an unreadable existing file stops the command instead of being overwritten; test `test_persist_gives_each_bucket_only_its_own_access_tags`).
+**P1. `persist` copied the full list of private molecules into the public bucket.** *Done* (56f723a: each bucket now gets only its own tags, merged with the tags already there; an unreadable existing file stops the command instead of being overwritten; test `test_persist_gives_each_bucket_only_its_own_access_tags`).
 `_copy` passes the project's whole per-model `access.json` (public and private SMILES) to both the
 public and the private writer, which upload it verbatim
 ([base.py:1386](../isaura/base.py#L1386)). `push` then relays it to the cloud. It also overwrites
@@ -81,13 +84,13 @@ canonical buckets at all (the bucket is the tag). Behaviour change: yes. The clo
 private bucket is empty (December 2026), so nothing private was persisted and pushed: the remote is
 not affected, only local stores.
 
-**P2. `persist` of a wide model put private molecules in the public `index.sqlite`.** *Done* (each writer now has its own temporary folder; test `test_persist_keeps_each_bucket_index_to_its_own_molecules`). The
+**P2. `persist` of a wide model put private molecules in the public `index.sqlite`.** *Done* (56f723a: each writer now has its own temporary folder; test `test_persist_keeps_each_bucket_index_to_its_own_molecules`). The
 public and private writers share one temporary index file (same `tmpdir_sinkw`,
 [base.py:1285](../isaura/base.py#L1285)), so each uploaded index lists both sets. Reproduced locally.
 The inflated public index also makes `push` add private keys to the cloud public Bloom filter.
 **Change:** one index file per writer. Behaviour change: yes (fixes it).
 
-**P3. Missing or unknown access tags fail open to public.** *Done* (unknown or missing tags raise; an absent project access.json still means public; tests test_p3_*). Any tag other than exactly
+**P3. Missing or unknown access tags fail open to public.** *Done* (cba3087: unknown or missing tags raise; an absent project access.json still means public; tests test_p3_*). Any tag other than exactly
 `private` (a typo, `"Private "`, a missing field) routes to public
 ([base.py:1724](../isaura/base.py#L1724)); a missing or unreadable bucket `access.json` is read as
 public ([manage.py:243](../isaura/manage.py#L243)); a failed tag upload is ignored. **Change:**
@@ -102,7 +105,7 @@ level; validate names against S3 rules (lowercase, 3–63 characters). Behaviour
 is ignored, and with `-y` there is no warning ([cli.py:348](../isaura/cli.py#L348)). **Change:** error
 when `--version` is given without `--model-id`. Behaviour change: yes.
 
-**P6. Unreadable index files are treated as absent, then overwritten.** *Done* (only a missing file means new, any other load error raises; tests test_p6_*). Any error while
+**P6. Unreadable index files are treated as absent, then overwritten.** *Done* (cba3087: only a missing file means new, any other load error raises; tests test_p6_*). Any error while
 downloading `bloom.pkl` or `index.json` (timeout, server error, the MinIO lock error) gives an empty
 filter, which the caller later uploads over the real one
 ([base.py:405](../isaura/base.py#L405)). During `push`, the cloud forgets every molecule other
@@ -119,7 +122,7 @@ number ([base.py:854](../isaura/base.py#L854)). Pinned by the strict xfail test
 `test_pushes_from_two_machines_keep_both`. **Change:** unique chunk names (for example a random
 suffix), so files never collide. Behaviour change: chunk file names.
 
-**P9. The Bloom filter checkpoint is uploaded before the rows it covers.** *Done* (molecules join the filter only after their rows are uploaded; tests test_p9_*). Every 50,000
+**P9. The Bloom filter checkpoint is uploaded before the rows it covers.** *Done* (cba3087: molecules join the filter only after their rows are uploaded; tests test_p9_*). Every 50,000
 molecules ([base.py:460](../isaura/base.py#L460)). A crash mid-write leaves the store claiming
 molecules it never wrote. **Change:** upload the filter only after the rows. Behaviour change: no
 (only after a crash).
@@ -130,7 +133,7 @@ code on every machine that reads it, and the format is tied to the unmaintained 
 trusted.
 
 **P11. `~/.isaura/.env` holds cloud secrets with default permissions** (readable by every local user
-on this machine: `-rw-rw-r--`). *Done* (`~/.isaura/.env` is owner-only, existing files are tightened; tests
+on this machine: `-rw-rw-r--`). *Done* (cba3087: `~/.isaura/.env` is owner-only, existing files are tightened; tests
 `test_p11_*`). Behaviour change: no.
 
 **P12. The local MinIO listens on all network interfaces** with fixed credentials
@@ -141,27 +144,27 @@ local store. **Change:** bind to `127.0.0.1`; rename the container from `minio` 
 
 ## 3. Wrong results and silent data loss
 
-**C1. Spaces around a molecule break reads.** *Done* (December 2026: write and pull/copy store the stripped molecule; tests test_c1_padded_input_is_stored_stripped_and_readable, test_c1_sink_writer_stores_stripped_input). Writers strip spaces before the Bloom check
+**C1. Spaces around a molecule break reads.** *Done* (70d70f8, December 2026: write and pull/copy store the stripped molecule; tests test_c1_padded_input_is_stored_stripped_and_readable, test_c1_sink_writer_stores_stripped_input). Writers strip spaces before the Bloom check
 but store the original value ([manage.py:353](../isaura/manage.py#L353),
 [base.py:1311](../isaura/base.py#L1311)). A read of the clean molecule passes the Bloom check and
 finds no row. **Change:** store the stripped value. Behaviour change: only for padded inputs.
 
-**C2. A file without an `input`/`smiles` column writes nothing, silently.** *Done* (December 2026: a frame/CSV without input or smiles raises ValueError; NaN/None/blank inputs are dropped and reported as blank inputs, separately from duplicates; tests test_c2_frame_without_molecule_column_raises_and_stores_nothing, test_c2_empty_inputs_are_dropped_not_stored_as_text, test_c2_sink_writer_drops_empty_inputs). Every row is
+**C2. A file without an `input`/`smiles` column writes nothing, silently.** *Done* (24f3966, December 2026: a frame/CSV without input or smiles raises ValueError; NaN/None/blank inputs are dropped and reported as blank inputs, separately from duplicates; tests test_c2_frame_without_molecule_column_raises_and_stores_nothing, test_c2_empty_inputs_are_dropped_not_stored_as_text, test_c2_sink_writer_drops_empty_inputs). Every row is
 dropped and reported as "duplicates skipped" (the cause of the eos3mk2/eos9ym3 header incident).
 Empty input cells are stored as the text `"nan"`. **Change:** fail on a missing column, drop empty
 inputs, report blanks separately from duplicates. Behaviour change: yes.
 
-**C3. Reads hide missing rows.** *Done* (December 2026: every read path returns one row per input in input order, first stored copy wins, a molecule the Bloom filter claims without a row is padded and reported; a chunk download is retried 3 times then fails the read; read_batched(ordered=False) yields found rows only; tests test_c3_molecule_in_bloom_without_row_is_padded_and_reported, test_c3_duplicate_stored_row_returns_one_row_per_input, test_c3_failed_chunk_download_is_retried_then_fails_the_read, test_c3_reorder_takes_first_stored_copy_and_pads_misses). When the Bloom filter says a molecule is stored but no row
+**C3. Reads hide missing rows.** *Done* (ae641d8, December 2026: every read path returns one row per input in input order, first stored copy wins, a molecule the Bloom filter claims without a row is padded and reported; a chunk download is retried 3 times then fails the read; read_batched(ordered=False) yields found rows only; tests test_c3_molecule_in_bloom_without_row_is_padded_and_reported, test_c3_duplicate_stored_row_returns_one_row_per_input, test_c3_failed_chunk_download_is_retried_then_fails_the_read, test_c3_reorder_takes_first_stored_copy_and_pads_misses). When the Bloom filter says a molecule is stored but no row
 exists, the narrow DuckDB path returns fewer rows, the other paths return blank rows, and none
 reports it. A chunk that fails to download is skipped with a warning
 ([stream.py:196](../isaura/stream.py#L196)), so its molecules come back blank and the command
 succeeds. **Change:** one contract for all read paths: one row per input, misses counted and
 reported; a failed download retries then fails. Behaviour change: yes.
 
-**C4. A read with any unstored molecule exits.** *Done* (December 2026: unstored molecules come back as blank rows with one warning (count and up to 5 examples) and are not looked up; pull skips them with a warning; tests test_c4_unstored_molecules_read_as_blank_rows_with_one_warning, test_c4_pull_skips_unstored_molecules). Exact mode stops with "inputs not indexed"
-([manage.py:584](../isaura/manage.py#L584)). The earlier plan said blank rows. Decide which is the
-contract. ersilia filters with `IsauraChecker` first, so it is not affected. The read returns a blank row
-for each unstored molecule and warns with the count, matching C3.
+**C4. A read with any unstored molecule exits.** *Done* (ae641d8, December 2026: unstored molecules come back as blank rows with one warning (count and up to 5 examples) and are not looked up; pull skips them with a warning; tests test_c4_unstored_molecules_read_as_blank_rows_with_one_warning, test_c4_pull_skips_unstored_molecules). Exact mode stopped with "inputs not indexed"
+([manage.py:584](../isaura/manage.py#L584)), while the earlier plan said blank rows. Contract, matching
+C3: a blank row for each unstored molecule and one warning with the count. ersilia filters with
+`IsauraChecker` first, so it is not affected.
 
 **C5. ersilia's private reads stop ersilia.** *Decided: postponed* until isaura is ready. ersilia switches a reader to the private bucket by
 setting `reader.bucket`, but the reader keeps the public bucket's Bloom filter, finds the private
@@ -169,53 +172,53 @@ molecules "not indexed" and calls `sys.exit`, which ersilia does not catch. **Ch
 bucket change rebuilds the filter, or ersilia uses one reader per bucket (fits K6: change ersilia).
 Also fixed by R1 (exceptions instead of exit).
 
-**C6. Wide or narrow is decided from live GitHub metadata.** *Done* (December 2026: writes record output_dimension in catalog.json; reader, copy and pull take it from there, then GitHub, then one stored chunk footer, and use is_wide(); a GitHub fetch must return HTTP 200 metadata (timeout 5/30 s) or it raises, so a new model cannot be written without it; tests test_c6_catalog_records_output_dimension, test_c6_wide_layout_comes_from_catalog_when_github_fails, test_c6_layout_counted_from_stored_chunk_without_catalog_or_github, test_c6_new_model_write_fails_without_github_metadata, test_c6_fetch_schema_from_github_rejects_error_pages, test_c6_github_requests_have_a_timeout). If GitHub is unreachable or
+**C6. Wide or narrow is decided from live GitHub metadata.** *Done* (b2e2e97, December 2026: writes record output_dimension in catalog.json; reader, copy and pull take it from there, then GitHub, then one stored chunk footer, and use is_wide(); a GitHub fetch must return HTTP 200 metadata (timeout 5/30 s) or it raises, so a new model cannot be written without it; tests test_c6_catalog_records_output_dimension, test_c6_wide_layout_comes_from_catalog_when_github_fails, test_c6_layout_counted_from_stored_chunk_without_catalog_or_github, test_c6_new_model_write_fails_without_github_metadata, test_c6_fetch_schema_from_github_rejects_error_pages, test_c6_github_requests_have_a_timeout). If GitHub is unreachable or
 rate-limited, a 404 page is parsed as metadata ([metadata.py:117](../isaura/metadata.py#L117)) and a
 wide model is treated as narrow: written with 2 M-row chunks and `index.json`, read through DuckDB
 (out of memory). The reader also hardcodes `>= 100` instead of the configurable threshold.
 **Change:** record the layout in `catalog.json` at write time and read it from there; GitHub only
 as a fallback; a failed fetch is an error. Behaviour change: yes, when GitHub fails.
 
-**C7. Without `run_columns.csv`, types are guessed per batch.** *Done* (writes fail when run_columns.csv cannot be fetched or declares an unknown type; ISAURA_ALLOW_INFERRED_TYPES=1 restores the old fallback with a warning; tests test_c7_*). A missing or rate-limited
+**C7. Without `run_columns.csv`, types are guessed per batch.** *Done* (ff161a5: writes fail when run_columns.csv cannot be fetched or declares an unknown type; ISAURA_ALLOW_INFERRED_TYPES=1 restores the old fallback with a warning; tests test_c7_*). A missing or rate-limited
 file logs an error and the write continues with inferred types, which can differ between batches,
 breaking K1. Unknown declared types become strings. **Change:** fail, with an explicit override.
 
-**C8. Pulled integer columns with blanks become float64.** *Done* (December 2026: persist and pull take column types from the stored chunk's Parquet schema, so an int32 column with blanks stays int32; tests test_c8_persist_and_pull_keep_integer_column_with_blanks_as_int32, test_c8_resolve_copy_types_prefers_stored_schema). `resolve_copy_types` reads types
+**C8. Pulled integer columns with blanks become float64.** *Done* (e003888, December 2026: persist and pull take column types from the stored chunk's Parquet schema, so an int32 column with blanks stays int32; tests test_c8_persist_and_pull_keep_integer_column_with_blanks_as_int32, test_c8_resolve_copy_types_prefers_stored_schema). `resolve_copy_types` reads types
 from the pandas frame, where an int32 column with nulls is already float64
 ([parquet.py:252](../isaura/parquet.py#L252)). **Change:** take types from the Parquet schema.
 
-**C9. `remove` can rebuild an incomplete Bloom filter.** *Done* (remove takes membership from the Bloom filter and rebuilds filter, index.json (if present) and index.sqlite from the surviving chunks; a failed chunk rewrite aborts before any index changes; repeated keys de-duplicated; scan errors raise; tests test_c9_*). For models with an `index.json`,
+**C9. `remove` can rebuild an incomplete Bloom filter.** *Done* (4c398bb: remove takes membership from the Bloom filter and rebuilds filter, index.json (if present) and index.sqlite from the surviving chunks; a failed chunk rewrite aborts before any index changes; repeated keys de-duplicated; scan errors raise; tests test_c9_*). For models with an `index.json`,
 membership and the rebuilt filter come from `index.json`, which wide writers stopped updating in
 workstream 4; molecules written since are dropped from the filter. A chunk that fails to rewrite or
 scan is skipped, yet the molecules are removed from the index. Models with repeated rows crash the
 index rebuild after the chunks were rewritten. **Change:** rebuild from the chunk files, abort before
 touching any index if a chunk fails, de-duplicate keys. Behaviour change: yes.
 
-**C10. `persist` and `pull` swallow errors.** *Done* (persist and pull abort on any add_rows error; tests test_c10_persist_chunk_upload_failure_aborts). `_SinkWriter.add_rows` catches everything but
+**C10. `persist` and `pull` swallow errors.** *Done* (ee4de67: persist and pull abort on any add_rows error; tests test_c10_persist_chunk_upload_failure_aborts). `_SinkWriter.add_rows` catches everything but
 `RuntimeError` (so a bad cast or failed upload becomes "0 rows added",
 [base.py:1342](../isaura/base.py#L1342)); a retry can store rows twice. **Change:** let errors abort
 the command.
 
-**C11. `pull` reports the wrong count.** *Done* (December 2026: pull prints the molecules added this run plus how many were already local, and writes access.json tags with the local bucket's access; tests test_c11_pull_counts_only_molecules_added_this_run, test_c11_pulled_model_has_access_tags). "N rows fetched" prints the total stored locally,
+**C11. `pull` reports the wrong count.** *Done* (7e53afa, December 2026: pull prints the molecules added this run plus how many were already local, and writes access.json tags with the local bucket's access; tests test_c11_pull_counts_only_molecules_added_this_run, test_c11_pulled_model_has_access_tags). "N rows fetched" prints the total stored locally,
 not the rows pulled ([base.py:1671](../isaura/base.py#L1671)). Pulled models get no per-model
 `access.json`, so they cannot be persisted later.
 
-**C12. `inspect` ignores a `smiles` header** *Done* (December 2026: inspect -i accepts input or smiles (ValueError, clean CLI error, otherwise) and decides presence with each model's Bloom filter; tests test_c12_inspect_accepts_input_or_smiles_header, test_c12_inspect_without_molecule_column_raises, test_c12_inspect_uses_bloom_filter_like_read). It reported 0 rows; it also decides presence from the index
+**C12. `inspect` ignores a `smiles` header** *Done* (ec483ff, December 2026: inspect -i accepts input or smiles (ValueError, clean CLI error, otherwise) and decides presence with each model's Bloom filter; tests test_c12_inspect_accepts_input_or_smiles_header, test_c12_inspect_without_molecule_column_raises, test_c12_inspect_uses_bloom_filter_like_read). It reported 0 rows; it also decides presence from the index
 while `read` uses the Bloom filter, so the two can disagree. **Change:** same header handling and same
 membership test as `read`.
 
-**C13. Log messages lose text in square brackets.** *Done* (December 2026: console logger uses markup=False; tests test_c13_log_messages_keep_square_brackets). The console logger reads messages as
+**C13. Log messages lose text in square brackets.** *Done* (130af24, December 2026: console logger uses markup=False; tests test_c13_log_messages_keep_square_brackets). The console logger reads messages as
 Rich markup ([logging.py:38](../isaura/logging.py#L38)): `[stream]`, `[dtype]` and SMILES atoms like
 `[nH]` disappear (checked: `c1cc[nH]c1` prints as `c1ccc1`), and a message containing `[/` is lost.
 **Change:** `markup=False`.
 
-**C14. `isaura read -o` crashes on values with commas or quotes.** *Done* (December 2026: values and header names are quoted only when they contain a comma, quote or newline; tests test_c14_streaming_csv_sink_quotes_values_that_need_it). The CSV writer uses
+**C14. `isaura read -o` crashes on values with commas or quotes.** *Done* (b0e1e0e, December 2026: values and header names are quoted only when they contain a comma, quote or newline; tests test_c14_streaming_csv_sink_quotes_values_that_need_it). The CSV writer uses
 `quoting_style="none"` ([progress.py](../isaura/progress.py)). **Change:** quote when needed.
 
 **C15. `persist -o DIR` crashes** after downloading every model in the project, not just the one asked
 for. *Proposed.* **Change:** remove `-o` from `persist` (a dump is not a persist).
 
-**C16. Catalog and stats can mix up `v1` and `v10`.** *Done* (December 2026: inspect, catalog and stats list model/version prefixes with a trailing /; tests test_c16_inspect_and_stats_keep_v1_and_v10_apart). Model prefixes have no trailing `/`
+**C16. Catalog and stats can mix up `v1` and `v10`.** *Done* (8b24e9c, December 2026: inspect, catalog and stats list model/version prefixes with a trailing /; tests test_c16_inspect_and_stats_keep_v1_and_v10_apart). Model prefixes have no trailing `/`
 ([manage.py:1865](../isaura/manage.py#L1865)). **Change:** add it.
 
 ---
