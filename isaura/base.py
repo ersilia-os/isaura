@@ -1,5 +1,6 @@
-import boto3, collections, duckdb, gc, json, os, pandas as pd, pickle, pyarrow as pa, pyarrow.parquet as pq, random, requests, sqlite3, sys, time, uuid
+import boto3, collections, duckdb, gc, json, os, pandas as pd, pickle, pyarrow as pa, pyarrow.parquet as pq, random, requests, sqlite3, time, uuid
 from isaura.const import INPUT_C as _INPUT_C, INDEX_SQLITE_FILE, INDEX_FORMAT, INDEX_GRANULARITY
+from isaura.errors import IsauraError
 from botocore.config import Config
 from botocore.exceptions import ClientError
 from boto3.s3.transfer import TransferConfig
@@ -231,7 +232,7 @@ class MinioStore:
       use_threads=use_threads,
     )
     if not self.ping(self.client):
-      sys.exit(1)
+      raise IsauraError(f"Cannot reach the store at {self.endpoint}.")
 
   def ping(self, store):
     """Return True if the MinIO health endpoint responds with 200, False otherwise."""
@@ -259,33 +260,30 @@ class MinioStore:
       return False
 
   def ensure_bucket(self, bucket):
-    """Create the bucket if it does not already exist. Exits on failure."""
+    """Create the bucket if it does not already exist. Raises IsauraError on failure."""
     try:
       self.client.head_bucket(Bucket=bucket)
     except Exception:
       try:
         self.client.create_bucket(Bucket=bucket)
       except Exception as e:
-        logger.error(e)
-        sys.exit(1)
+        raise IsauraError(f"Could not create project '{bucket}': {e}") from e
 
   def require_bucket(self, bucket):
-    """Exit with a helpful error if the bucket does not exist."""
+    """Raise IsauraError with a helpful message if the bucket does not exist."""
     try:
       self.client.head_bucket(Bucket=bucket)
     except Exception:
       if bucket in (pub_bucket, priv_bucket) and self.endpoint == MINIO_ENDPOINT:
         # R5: the canonical local buckets come from `isaura engine --start`, not `isaura create`
-        logger.error(
+        raise IsauraError(
           f"The local bucket '{bucket}' does not exist. It is created when the local store starts: "
           "run 'isaura engine --start', then try again."
-        )
-      else:
-        logger.error(
-          f"Project '{bucket}' does not exist. Run 'isaura info' to see available projects or "
-          f"'isaura create -pn {bucket} --access <public|private>' to create it."
-        )
-      sys.exit(1)
+        ) from None
+      raise IsauraError(
+        f"Project '{bucket}' does not exist. Run 'isaura info' to see available projects or "
+        f"'isaura create -pn {bucket} --access <public|private>' to create it."
+      ) from None
 
   def download_file(self, bucket, key, local):
     """Download an object from MinIO to a local path. Raises on missing key."""
@@ -1741,14 +1739,14 @@ class _BaseTransfer:
     return chunk_row_limit(self._get_output_dimension())
 
   def _download_if_exists(self, key, local):
-    """Download key to local path. Exits the process if the download fails."""
+    """Download key to local path. Raises IsauraError if the download fails."""
     try:
       self.store.download_file(self.bucket, key, local)
       return True
     except Exception as e:
-      logger.error(f"Either model id or version or project name are maybe specified wrongly. Results -> {e}")
-      sys.exit(1)
-      return False
+      raise IsauraError(
+        f"Could not read {self.bucket}/{key}: check the model id, version and project name ({e})"
+      ) from e
 
   def _load_metadata(self):
     """Download and parse the access metadata file for this model.

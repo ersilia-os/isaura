@@ -11,6 +11,7 @@ from isaura.manage import (
   IsauraPush,
   IsauraStat,
 )
+from isaura.errors import IsauraError
 from isaura.helpers import (
   DEFAULT_BUCKET_NAME,
   DEFAULT_PRIVATE_BUCKET_NAME,
@@ -74,7 +75,18 @@ def _resolve_version(model_id, bucket, store):
     return "v1"
 
 
-@click.group()
+class _IsauraGroup(click.RichGroup):
+  """R1: the library raises IsauraError; the CLI is the one place that prints it and exits 1."""
+
+  def invoke(self, ctx):
+    try:
+      return super().invoke(ctx)
+    except IsauraError as e:
+      logger.error(str(e))
+      sys.exit(1)
+
+
+@click.group(cls=_IsauraGroup)
 def cli():
   pass
 
@@ -535,7 +547,7 @@ def info(cloud):
     title = "Local projects"
   try:
     store = MinioStore(endpoint=endpoint, access=access, secret=secret)
-  except SystemExit:
+  except IsauraError:
     target = "remote store" if cloud else "local MinIO"
     console.print(f"[red]Could not connect to {target}.[/]" + ("" if cloud else " Is Docker running? Try [bold]isaura engine --start[/bold]."))
     sys.exit(1)

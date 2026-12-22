@@ -131,14 +131,12 @@ def configure_remote_interactive() -> None:
 def _try_credential_check(endpoint, access, secret) -> tuple[bool | None, str]:
     """Attempt a MinioStore credential check, returning (ok, message).
 
-    Returns (None, message) if the server is unreachable (ping → sys.exit),
+    Returns (None, message) if the server is unreachable,
     (True, message) on success, (False, message) on auth failure.
     """
     from isaura.base import MinioStore
     try:
         store = MinioStore(endpoint=endpoint, access=access, secret=secret)
-    except SystemExit:
-        return None, "[red]✗ server unreachable[/]"
     except Exception:
         return None, "[red]✗ server unreachable[/]"
     ok = store.credential_check()

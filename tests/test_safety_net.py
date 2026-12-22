@@ -17,6 +17,7 @@ import pytest
 from conftest import LOCAL_PRI, LOCAL_PUB, set_project_access
 from isaura.base import BloomIndex, read_index_keys
 from isaura.const import ACCESS_FILE, CATALOG_FILE
+from isaura.errors import IsauraError
 from isaura.manage import IsauraCopy, IsauraMolRemover, IsauraPush, IsauraReader, IsauraWriter
 from isaura.utils import get_base
 
@@ -227,7 +228,7 @@ def test_c3_failed_chunk_download_is_retried_then_fails_the_read(
     pd.testing.assert_frame_equal(read(model, v, b, query), before)
     assert len(calls) == 2
   else:
-    with pytest.raises(SystemExit):
+    with pytest.raises(IsauraError, match="simulated download failure"):
       read(model, v, b, query)
     assert len(calls) == isaura.stream.DOWNLOAD_RETRIES + 1
 
@@ -1097,21 +1098,18 @@ def test_p5_destroy_project_without_an_answer_aborts(project):
 # --- missing canonical local bucket points to `isaura engine --start` (R5) -------------------------
 
 
-def test_r5_missing_canonical_local_bucket_says_start_the_engine(s3, monkeypatch, capsys):
+def test_r5_missing_canonical_local_bucket_says_start_the_engine(s3, monkeypatch):
   import isaura.base
 
   monkeypatch.setattr(isaura.base, "pub_bucket", "fresh-machine-public")  # never created
-  with pytest.raises(SystemExit):
+  with pytest.raises(IsauraError) as e:
     s3.require_bucket("fresh-machine-public")
-  out = " ".join(re.sub(r"\x1b\[[0-9;]*m", "", capsys.readouterr().out).split())
-  assert "isaura engine --start" in out and "isaura create" not in out
+  assert "isaura engine --start" in str(e.value) and "isaura create" not in str(e.value)
 
 
-def test_r5_missing_project_still_suggests_create(s3, capsys):
-  with pytest.raises(SystemExit):
+def test_r5_missing_project_still_suggests_create(s3):
+  with pytest.raises(IsauraError, match="isaura create"):
     s3.require_bucket("no-such-project-r5")
-  out = " ".join(re.sub(r"\x1b\[[0-9;]*m", "", capsys.readouterr().out).split())
-  assert "isaura create" in out
 
 
 # --- persist has no -o dump option (C15) ------------------------------------------------------------
@@ -1358,3 +1356,29 @@ def test_p8_chunk_numbers_are_unique_increasing_and_fit_64_bits():
   assert len(seen) == 5000 and prev < 2**63
   assert new_chunk_idx(after=2**62) == 2**62 + 1 or new_chunk_idx(after=2**62) > 2**62
   assert new_chunk_idx(after=7) > 10**18  # an existing chunk_7 is followed by a time-based number
+
+
+# --- library code raises IsauraError instead of exiting the host program (R1) ----------------------
+
+
+def test_r1_library_never_calls_sys_exit():
+  """Only the CLI (and the interactive configure screens) may exit the process."""
+  root = Path(__file__).resolve().parents[1] / "isaura"
+  offenders = [
+    f"{p.name}:{i}" for p in root.glob("*.py") if p.name not in ("cli.py", "configure.py")
+    for i, line in enumerate(p.read_text().splitlines(), 1) if "sys.exit(" in line
+  ]
+  assert offenders == []
+
+
+def test_r1_unreachable_store_raises_isaura_error():
+  from isaura.base import MinioStore
+
+  with pytest.raises(IsauraError, match="Cannot reach the store"):
+    MinioStore(endpoint="http://127.0.0.1:9", access="x", secret="y")
+
+
+def test_r1_cli_prints_isaura_errors_and_exits_1(s3):
+  r = _run_cli("read", "-m", "eosnarw", "-v", "v1", "-pn", "no-such-project-r1", "-i", __file__)
+  assert r.exit_code == 1 and "does not exist" in r.output
+  assert r.exception is None or isinstance(r.exception, SystemExit)

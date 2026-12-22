@@ -234,7 +234,9 @@ for. *Done* (December 2026: `-o` removed from `persist`, with the dump code behi
 
 ## 4. Robustness
 
-**R1. Library code calls `sys.exit`.** *Proposed.* `MinioStore`, the reader and others exit the process;
+**R1. Library code calls `sys.exit`.** *Done* (December 2026: library code raises `isaura.errors.IsauraError`, with the
+original error kept as its cause; the CLI catches it in one place, prints the message and exits 1;
+`configure.py`, the interactive `isaura configure` screens, still exits; tests `test_r1_*`). `MinioStore`, the reader and others exit the process;
 ersilia catches `Exception`, not exits. **Change:** raise exceptions; only `cli.py` exits.
 
 **R2. Configuration has side effects and surprises.** *Proposed.* Importing isaura writes

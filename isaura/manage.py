@@ -1,4 +1,4 @@
-import csv, datetime, json, os, shutil, sqlite3, sys, time, uuid, pyarrow.parquet as pq, pandas as pd
+import csv, datetime, json, os, shutil, sqlite3, time, uuid, pyarrow.parquet as pq, pandas as pd
 from collections import defaultdict, Counter
 from contextlib import AbstractContextManager
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -12,6 +12,7 @@ from rich.progress import (
   TimeElapsedColumn,
   TimeRemainingColumn,
 )
+from isaura.errors import IsauraError
 from isaura.base import _BaseTransfer, BloomIndex, TrancheState, LocationSink, PendingKeys, molecule_keys, bucket_access, download_if_exists, build_location_index, drop_repeated_keys, scan_chunk_locations, read_complete_keys, MinioStore, DuckDBMinio, _S3RangeFile, upload_catalog_json, read_catalog, resolve_output_dimension, stored_columns, stored_schema
 from isaura.helpers import (
   ACCESS_FILE,
@@ -545,8 +546,7 @@ class IsauraReader:
     try:
       return molecule_header(columns, source)
     except ValueError as e:
-      logger.error(str(e))
-      sys.exit(1)
+      raise IsauraError(str(e)) from e
 
   def _prepare_read(self, df=None, missing_note="they come back as blank rows"):
     """Validate inputs and resolve them to queryable molecule strings.
@@ -568,10 +568,9 @@ class IsauraReader:
       logger.debug(f"[read:prepare] approximate mode — loading index for collection={self.collection}")
       index = self._load_index()
       if index and len(index) < MIN_NNS_RESULT_SIZE:
-        logger.error(
-          f"Minimum precalculation size for enabling nearest neighbor search is {MIN_NNS_RESULT_SIZE}, found {len(index)}. Aborting the Ops!"
+        raise IsauraError(
+          f"Approximate search needs at least {MIN_NNS_RESULT_SIZE} stored molecules, found {len(index)}."
         )
-        sys.exit(1)
       st = time.perf_counter()
       wanted = get_apprx(wanted, self.collection)
       et = time.perf_counter()
@@ -1010,9 +1009,10 @@ class IsauraReader:
         out = result
       elapsed = time.time() - t0
       logger.debug(f"Query successfully fetched for a given inputs in {elapsed:.2f} sec")
+    except IsauraError:
+      raise
     except Exception as e:
-      logger.error(f"[read] query failed: {e}")
-      sys.exit(1)
+      raise IsauraError(f"Read failed: {e}") from e
     rate = total_rows / elapsed if elapsed > 0 and total_rows else 0.0
     logger.debug(
       f"[read] done model={self.pref} inputs={len(wanted)} matched={total_rows} "
@@ -1066,9 +1066,10 @@ class IsauraReader:
             stage="emitting", emitted_rows=total_rows, unresolved=max(0, len(wanted) - total_rows)
           )
           yield chunk
+    except IsauraError:
+      raise
     except Exception as e:
-      logger.error(f"[read_batched] query failed: {e}")
-      sys.exit(1)
+      raise IsauraError(f"Read failed: {e}") from e
     finally:
       if sink is not None:
         sink.__exit__(None, None, None)
@@ -1286,15 +1287,13 @@ class IsauraMolRemover:
     """
     to_remove_list = self._read_inputs()
     if not to_remove_list:
-      logger.error("No valid molecules found in input file.")
-      sys.exit(1)
+      raise IsauraError("No valid molecules found in the input file.")
     to_remove = set(to_remove_list)
 
     # C9: membership from the Bloom filter for every model (wide writers stopped updating index.json).
     bi = BloomIndex(self.store, self.bucket, self.base_prefix, self.tmpdir, load_index=False)
     if len(bi.sbf) == 0:
-      logger.error(f"No index found for {self.model_id}/{self.model_version} in {self.bucket}.")
-      sys.exit(1)
+      raise IsauraError(f"No index found for {self.model_id}/{self.model_version} in {self.bucket}.")
     has_json_index = self._has_file(INDEX_FILE)
     had_index_sqlite = self._has_index_sqlite()
     actually_present = {k for k in to_remove if bi.seen(k)}
@@ -1305,8 +1304,7 @@ class IsauraMolRemover:
 
     chunk_keys = self._list_chunk_keys()
     if not chunk_keys:
-      logger.error("No chunk files found.")
-      sys.exit(1)
+      raise IsauraError(f"No chunk files found for {self.model_id}/{self.model_version} in {self.bucket}.")
 
     total_removed = 0
     failed = []
@@ -1572,11 +1570,10 @@ class IsauraPush:
         if errors:
           # Do not merge the bloom filter / catalog: the cloud would then list molecules
           # whose data never arrived. Re-running push uploads every object again.
-          logger.error(
+          raise IsauraError(
             f"{len(errors)}/{len(keys)} objects failed to upload for "
-            f"{self.model_id}/{self.model_version} ({access}). Aborting push."
+            f"{self.model_id}/{self.model_version} ({access}). Push aborted."
           )
-          sys.exit(1)
         with logger.console.status("Merging bloom filter and index...", spinner="dots"):
           merged_entries, cloud_chunks = self._merge_bloom_index(
             local_store, src_bucket, cloud_store, dst_bucket, tmpdir
@@ -1590,8 +1587,9 @@ class IsauraPush:
         except Exception:
           pass
     if not has_data:
-      logger.error("No data found in any default bucket for a given model! Aborting push.")
-      sys.exit(1)
+      raise IsauraError(
+        f"No local data for {self.model_id}/{self.model_version} in isaura-public or isaura-private: nothing to push."
+      )
     console.print(f"[green]✓[/green] [bold]{self.model_id}/{self.model_version}[/bold] pushed to cloud")
 
 

@@ -1,4 +1,3 @@
-import sys
 import time
 from collections import defaultdict
 
@@ -8,6 +7,7 @@ from isaura.const import (
   BATCH, BUILD_MAX_WAIT, BUILD_POLL_INTERVAL, BUILD_START_TIMEOUT,
   BUILD_STATUS_TIMEOUT, FLUSH_EVERY, NNS_ENDPOINT_BASE, TIMEOUT,
 )
+from isaura.errors import IsauraError
 from isaura.logging import logger
 from isaura.utils import log
 
@@ -210,14 +210,11 @@ def group_inputs(wanted, index, bloom=None, force=False):
   Returns:
       Dict mapping (row, chunk) tuples to sets of SMILES strings, or None on error.
   """
+  miss = [s for s in wanted if not bloom.seen(s)] if bloom else []
+  if miss:
+    raise IsauraError(f"inputs not indexed: {miss[:5]} total_missing={len(miss)}")
   try:
-    miss = []
-    if bloom:
-      miss = [s for s in wanted if not bloom.seen(s)]
     g = defaultdict(set)
-    if miss:
-      logger.error(f"inputs not indexed: {miss[:5]} total_missing={len(miss)}")
-      sys.exit(1)
     for s in wanted:
       r, c = index[s]
       g[int(r), int(c)].add(s)
