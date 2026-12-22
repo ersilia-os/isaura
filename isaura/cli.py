@@ -12,7 +12,7 @@ from isaura.manage import (
   IsauraStat,
 )
 from isaura.errors import IsauraError
-from isaura.const import DEFAULT_BUCKET_NAME, DEFAULT_PRIVATE_BUCKET_NAME, inspect_table, inspect_table_cloud
+from isaura.const import DEFAULT_BUCKET_NAME, DEFAULT_PRIVATE_BUCKET_NAME, inspect_table
 from isaura.logging import logger, console
 from isaura.metadata import show_figlet, run_docker_compose, get_engine_status
 from isaura.progress import make_table
@@ -478,8 +478,7 @@ def cmd_inspect_models(project_name, cloud):
   if not rows:
     console.print(f"[yellow]No models found in {project_name}[/]")
     return
-  cols = inspect_table_cloud if cloud else inspect_table
-  table = make_table(f"Model catalog in {project_name}", cols, rows)
+  table = make_table(f"Model catalog in {project_name}", inspect_table, rows)
   console.print(table)
 
 

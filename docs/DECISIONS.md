@@ -321,7 +321,10 @@ one core with a type-policy parameter (strict for writes, lossless for copies).
 (`flush`/`flush_df`, `_write_chunk`/`_write_chunk_df`, …). Keep the DataFrame/Arrow path only; the
 writer stops buffering up to 2 M Python dicts.
 
-**S4.** *Decided: go.* **One chunk-listing helper** (five copies today) and **one "count = catalog, else Parquet footers"
+**S4.** *Done.* `utils.list_chunks` / `is_chunk_key` (chunks sorted by number, oldest first) and
+`IsauraInspect.model_listing` / `molecule_counts` (catalog.json, else chunk footers; size = every file of
+the model), shared by `catalog` and `stats`. Local `catalog` on eos8a4x + eos5axz: 14.4 s, 520 MB →
+0.6 s, 160 MB. **One chunk-listing helper** (five copies today) and **one "count = catalog, else Parquet footers"
 helper** (four copies across `IsauraInspect` and `IsauraStat`, about 680 lines together, which
 disagree on sizes and types).
 

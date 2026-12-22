@@ -277,15 +277,9 @@ _KEYMAP = {
   "Publication Year": "PublicationYear",
 }
 
-inspect_table = [
+inspect_table = [  # S4: one catalog table, local and cloud
   {"key": "model", "name": "model/version", "justify": "left", "style": "bold"},
-  {"key": "entries", "name": "entry count", "justify": "right"},
-  {"key": "size", "name": "size", "justify": "right"},
-  {"key": "chunks", "name": "chunks", "justify": "right"},
-]
-inspect_table_cloud = [
-  {"key": "model", "name": "model/version", "justify": "left", "style": "bold"},
-  {"key": "entries", "name": "rows", "justify": "right"},
+  {"key": "entries", "name": "molecules", "justify": "right"},
   {"key": "size", "name": "size", "justify": "right"},
   {"key": "chunks", "name": "chunks", "justify": "right"},
 ]

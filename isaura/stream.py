@@ -17,7 +17,7 @@ from isaura.const import (
   WIDE_READ_TARGET_BYTES,
 )
 from isaura.logging import logger
-from isaura.utils import cleanup_temp_dir, make_temp, rss_mb
+from isaura.utils import chunk_index, chunk_order, cleanup_temp_dir, is_chunk_key, make_temp, rss_mb
 
 
 def _safe_decode_rows(pf, target_bytes=WIDE_READ_TARGET_BYTES, floor=256, ceil=1_000_000):
@@ -52,14 +52,6 @@ def _download_with_retry(store, bucket, key, local):
         raise RuntimeError(f"[stream] download of {key} failed after {attempt + 1} attempts: {e}") from e
       logger.warning(f"[stream] download of {key} failed ({e}); retrying")
       time.sleep(DOWNLOAD_BACKOFF * (2 ** attempt))
-
-
-def _chunk_idx_of(key):
-  """Parse the integer chunk index N from a `.../chunk_<N>.parquet` key, or None."""
-  try:
-    return int(key.rsplit("/chunk_", 1)[1].split(".")[0])
-  except Exception:
-    return None
 
 
 def stream_parquet_filtered(
@@ -124,18 +116,12 @@ def stream_parquet_filtered(
   rgs_available = 0
   executor = None
   try:
-    keys = sorted(
-      (
-        obj["Key"]
-        for obj in store.list_keys(bucket, prefix)
-        if obj["Key"].endswith(".parquet") and "/chunk_" in obj["Key"]
-      )
-    )
+    keys = sorted((o["Key"] for o in store.list_keys(bucket, prefix) if is_chunk_key(o["Key"])), key=chunk_order)
 
     # W4 chunk-level prune: skip whole chunk files the index says hold no wanted key.
     chunks_total = len(keys)
     if locations is not None:
-      keys = [k for k in keys if _chunk_idx_of(k) in locations]
+      keys = [k for k in keys if chunk_index(k) in locations]
       logger.debug(f"[stream] index prune: {len(keys)}/{chunks_total} chunks selected")
 
     logger.debug(f"[stream] starting: {len(keys)} files, {remaining} wanted, batch_size={batch_size}")
@@ -196,7 +182,7 @@ def stream_parquet_filtered(
         n_rows = pf.metadata.num_rows
         # W4 row-group prune: within a selected chunk, scan only the row groups the index
         # points at (default = all). The per-row-group is_in re-check below is unchanged.
-        allowed_rgs = locations.get(_chunk_idx_of(key)) if locations is not None else None
+        allowed_rgs = locations.get(chunk_index(key)) if locations is not None else None
         rg_list = (
           sorted(r for r in allowed_rgs if 0 <= r < n_rg) if allowed_rgs is not None else list(range(n_rg))
         )

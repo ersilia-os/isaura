@@ -14,7 +14,7 @@ from isaura.const import (
 from isaura.logging import logger, console
 from isaura.utils import (
   rss_mb, get_acc_key, get_base, get_coll, hive_prefix, make_temp, bind_temp_dirs, release_temp_dirs,
-  cpu_cnt,
+  cpu_cnt, chunk_index, list_chunks,
 )
 from isaura.parquet import (
   is_wide, chunk_row_limit, chunk_write_batch_rows, parquet_writer_kwargs, build_typed_array,
@@ -603,15 +603,7 @@ def drop_repeated_keys(conn):
 
 def chunk_files(store, bucket, base):
   """{chunk index: object key} of a model's chunk_*.parquet files."""
-  out = {}
-  for o in store.list_keys(bucket, f"{hive_prefix(base)}/"):
-    k = o["Key"]
-    if k.endswith(".parquet") and "/chunk_" in k:
-      try:
-        out[int(os.path.basename(k).split("_")[1].split(".")[0])] = k
-      except ValueError:
-        continue
-  return out
+  return {chunk_index(k): k for k, _ in list_chunks(store, bucket, base) if chunk_index(k) is not None}
 
 
 def _stored_index_copy(store, bucket, key, path):
@@ -748,13 +740,11 @@ def _catalog_entries(store, bucket, base, tmpdir):
 def stored_schema(store, bucket, base):
   """Arrow schema of one stored chunk, read from its footer only; None if there is no readable chunk."""
   try:
-    obj = next(
-      (o for o in store.list_keys(bucket, f"{hive_prefix(base.strip('/'))}/")
-       if o["Key"].endswith(".parquet") and "/chunk_" in o["Key"]), None,
-    )
-    if obj is None:
+    chunks = list_chunks(store, bucket, base)
+    if not chunks:
       return None
-    return pq.ParquetFile(_S3RangeFile(store.client, bucket, obj["Key"], size=obj["Size"])).schema_arrow
+    key, size = chunks[0]
+    return pq.ParquetFile(_S3RangeFile(store.client, bucket, key, size=size)).schema_arrow
   except Exception as e:
     logger.debug(f"[schema] could not read a chunk footer under {bucket}/{base}: {e}")
     return None
@@ -979,28 +969,13 @@ class ChunkState:
     stored chunk, so a write never overwrites one). Called before every narrow flush.
     """
     keys = self._list_chunks()
-    last = self._chunk_idx(keys[-1]) if keys else 0
+    last = (chunk_index(keys[-1]) or 0) if keys else 0
     self.state["data"] = {"next": new_chunk_idx(last)}
     logger.debug(f"chunk next: {self.state['data']['next']}")
 
   def _list_chunks(self):
-    """Return a sorted list of Parquet chunk keys for this model from MinIO."""
-    pref = hive_prefix(self.base) + "/"
-    keys = []
-    for obj in self.store.list_keys(self.bucket, pref):
-      k = obj["Key"]
-      if k.endswith(".parquet") and "/chunk_" in k:
-        keys.append(k)
-    return sorted(keys, key=self._chunk_idx)
-
-  def _chunk_idx(self, key):
-    """Parse and return the integer index from a chunk filename (e.g. chunk_3.parquet → 3)."""
-    base = os.path.basename(key)
-    name, _ = os.path.splitext(base)
-    try:
-      return int(name.split("_")[1])
-    except:
-      return 1
+    """This model's chunk keys, oldest first."""
+    return [k for k, _ in list_chunks(self.store, self.bucket, self.base)]
 
   def _write_chunk(self, rows, schema_cols, idx):
     """Write a list of row dicts to a new chunk_{idx}.parquet and upload it to MinIO.

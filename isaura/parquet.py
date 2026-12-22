@@ -16,7 +16,7 @@ from isaura.const import (
   WIDE_WRITE_BATCH_ROWS,
 )
 from isaura.logging import logger
-from isaura.utils import get_files_glob, hive_prefix
+from isaura.utils import get_files_glob, hive_prefix, list_chunks
 
 
 def is_wide(output_dimension):
@@ -80,13 +80,7 @@ def list_parquet_keys(store, bucket, base):
   prefix = hive_prefix(base) + "/"
   t0 = time.perf_counter()
   try:
-    keys = []
-    for obj in store.list_keys(bucket, prefix):
-      k = obj["Key"]
-      if k.endswith(".parquet") and "/chunk_" in k:
-        keys.append(k)
-    keys.sort()
-    uris = [f"s3://{bucket}/{k}" for k in keys]
+    uris = [f"s3://{bucket}/{k}" for k, _ in list_chunks(store, bucket, base)]
     dt = time.perf_counter() - t0
     logger.debug(f"[list_parquet_keys] listed {len(uris)} files in {dt:.3f}s bucket={bucket} prefix={prefix}")
     return uris if uris else get_files_glob(bucket, base)

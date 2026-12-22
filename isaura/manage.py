@@ -22,7 +22,7 @@ from isaura.const import (
 from isaura.logging import logger, console
 from isaura.utils import (
   bind_temp_dirs, release_temp_dirs, rss_mb, avail_mem, get_acc_key, get_base, get_coll, get_idx_key,
-  get_pref, hive_prefix, make_temp,
+  get_pref, hive_prefix, make_temp, is_chunk_key, chunk_order, list_chunks,
 )
 from isaura.parquet import (
   chunk_row_limit, is_wide, parquet_writer_kwargs, resolve_write_types, list_parquet_keys,
@@ -543,13 +543,8 @@ class IsauraReader:
     Downloads the first chunk file and inspects its schema. Falls back to
     header if no known INPUT_C column is found.
     """
-    prefix = hive_prefix(self.base) + "/"
     try:
-      keys = [
-        obj["Key"]
-        for obj in self.store.list_keys(self.bucket, prefix)
-        if obj["Key"].endswith(".parquet") and "/chunk_" in obj["Key"]
-      ]
+      keys = [k for k, _ in list_chunks(self.store, self.bucket, self.base)]
       if not keys:
         return header
       local = os.path.join(self.tmpdir, f"schema_probe_{uuid.uuid4().hex}.parquet")
@@ -1102,18 +1097,8 @@ class IsauraMolRemover:
     return inputs
 
   def _list_chunk_keys(self):
-    """Return a sorted list of Parquet chunk keys for this model."""
-    pref = hive_prefix(self.base_prefix) + "/"
-    keys = [
-      obj["Key"] for obj in self.store.list_keys(self.bucket, pref)
-      if obj["Key"].endswith(".parquet") and "/chunk_" in obj["Key"]
-    ]
-    def _idx(key):
-      try:
-        return int(os.path.basename(key).split("_")[1].split(".")[0])
-      except Exception:
-        return 0
-    return sorted(keys, key=_idx)
+    """This model's chunk keys, oldest first."""
+    return [k for k, _ in list_chunks(self.store, self.bucket, self.base_prefix)]
 
   def _rewrite_chunk(self, chunk_key, to_remove):
     """Download a chunk, filter out to_remove rows, re-upload (or delete if empty). Errors raise (C9).
@@ -1443,11 +1428,7 @@ class IsauraPush:
       cloud_bi.persist()
       merged_entries = len(cloud_bi.index or {})
     # count cloud chunks from listing
-    pref = hive_prefix(base) + "/"
-    cloud_chunks = sum(
-      1 for obj in cloud_store.list_keys(dst_bucket, pref)
-      if obj["Key"].endswith(".parquet") and "/chunk_" in obj["Key"]
-    )
+    cloud_chunks = len(list_chunks(cloud_store, dst_bucket, base))
     logger.debug(f"[push] merged bloom+index: entries={merged_entries} chunks={cloud_chunks}")
     return (merged_entries, cloud_chunks)
 
@@ -1745,29 +1726,58 @@ class IsauraInspect:
     except Exception:
       return None
 
-  def inspect_models(self, bucket, prefix_filter=""):
-    """Return a list of model info dicts for all models in the bucket.
+  def model_listing(self, bucket, prefix=""):
+    """S4: one LIST, grouped by model: {(mid, mv): {"chunks": [(key, size)], "bytes", "catalog"}}.
 
-    In cloud mode uses the fast listing path (_inspect_models_from_listing);
-    locally it lists each model's chunk files.
+    "bytes" counts every file of the model (chunks, Bloom filter, indexes, catalog). A model_id
+    (and model_version) given at construction limits the listing to it.
     """
-    if self.cloud:
-      return self._inspect_models_from_listing(bucket, prefix_filter)
-    out = []
-    for mid, mv in self.iter_models(bucket, prefix_filter=prefix_filter):
-      chunks = 0
-      total_bytes = 0
-      for obj in self.iter_object_meta(bucket, get_pref(mid, mv) + "/"):
-        k = obj.get("Key", "")
-        if "/chunk_" in k and k.endswith(".parquet"):
-          chunks += 1
-          total_bytes += int(obj.get("Size") or 0)
-      out.append({
-        "bucket": bucket, "model_id": mid, "model_version": mv,
-        "model": f"{mid}/{mv}", "entries": len(self.load_index(bucket, mid, mv)),
-        "size": self._fmt_size(total_bytes), "chunks": chunks,
-      })
-    return out
+    if self.model_id:
+      prefix = f"{self.model_id}/" + (f"{self.model_version}/" if self.model_version else "")
+    out = defaultdict(lambda: {"chunks": [], "bytes": 0, "catalog": None})
+    for obj in self.iter_object_meta(bucket, prefix):
+      k = obj.get("Key", "")
+      parts = k.split("/")
+      if len(parts) < 3:  # model/version/... ; skips the bucket's own access.json
+        continue
+      d = out[(parts[0], parts[1])]
+      size = int(obj.get("Size") or 0)
+      d["bytes"] += size
+      if k.endswith(f"/{CATALOG_FILE}"):
+        d["catalog"] = k
+      elif is_chunk_key(k):
+        d["chunks"].append((k, size))
+    for d in out.values():
+      d["chunks"].sort(key=lambda ks: chunk_order(ks[0]))
+    return dict(out)
+
+  def molecule_counts(self, bucket, listing):
+    """S4: {model: molecules}: catalog.json entries, else the sum of its chunk footers' row counts."""
+    counts = {}
+    with_cat = [(m, d["catalog"]) for m, d in listing.items() if d["catalog"]]
+    if with_cat:
+      with ThreadPoolExecutor(max_workers=min(16, len(with_cat))) as pool:
+        for (m, _), cat in zip(with_cat, pool.map(lambda mc: self.get_json(bucket, mc[1]), with_cat)):
+          if cat and "entries" in cat:
+            counts[m] = int(cat["entries"])
+    tasks = [(m, k, sz) for m, d in listing.items() if m not in counts for k, sz in d["chunks"]]
+    sums = defaultdict(int)
+    if tasks:
+      with ThreadPoolExecutor(max_workers=min(16, len(tasks))) as pool:
+        for (m, _, _), n in zip(tasks, pool.map(lambda t: self.parquet_num_rows(bucket, t[1], t[2]), tasks)):
+          sums[m] += int(n or 0)
+    return {m: counts.get(m, sums.get(m, 0)) for m in listing}
+
+  def inspect_models(self, bucket, prefix_filter=""):
+    """One row per model: molecules, size of all its files and chunk count, the same way locally and
+    on the cloud (S4)."""
+    listing = self.model_listing(bucket, prefix_filter)
+    counts = self.molecule_counts(bucket, listing)
+    return [
+      {"bucket": bucket, "model_id": mid, "model_version": mv, "model": f"{mid}/{mv}",
+       "entries": counts[(mid, mv)], "size": self._fmt_size(d["bytes"]), "chunks": len(d["chunks"])}
+      for (mid, mv), d in sorted(listing.items())
+    ]
 
   @staticmethod
   def _fmt_size(b):
@@ -1781,70 +1791,6 @@ class IsauraInspect:
     if b >= 1 << 10:
       return f"[dim]{b / (1 << 10):.1f} KB[/]"
     return f"[dim]{b} B[/]"
-
-  def _inspect_models_from_listing(self, bucket, prefix_filter=""):
-    """Single LIST for discovery. catalog.json for fast counts, footer reads as fallback."""
-    stats = defaultdict(lambda: {"chunks": [], "bytes": 0, "has_catalog": False, "catalog_key": None})
-    for obj in self.iter_object_meta(bucket, prefix_filter):
-      k = obj.get("Key", "")
-      parts = k.split("/")
-      if len(parts) < 2:
-        continue
-      mid, mv = parts[0], parts[1]
-      if k.endswith(f"/{CATALOG_FILE}"):
-        stats[(mid, mv)]["has_catalog"] = True
-        stats[(mid, mv)]["catalog_key"] = k
-        continue
-      if "/chunk_" not in k or not k.endswith(".parquet"):
-        continue
-      sz = int(obj.get("Size") or 0)
-      s = stats[(mid, mv)]
-      s["chunks"].append((k, sz))
-      s["bytes"] += sz
-
-    row_counts = {}
-
-    # fast path: fetch catalog.json for models that have it
-    catalog_models = [(mid, mv, s["catalog_key"]) for (mid, mv), s in stats.items() if s["has_catalog"]]
-    if catalog_models:
-      def _fetch_cat(key):
-        return self.get_json(bucket, key)
-      with ThreadPoolExecutor(max_workers=min(16, len(catalog_models))) as pool:
-        futs = {pool.submit(_fetch_cat, ck): (mid, mv) for mid, mv, ck in catalog_models}
-        for fut in as_completed(futs):
-          cat = fut.result()
-          if cat and "entries" in cat:
-            row_counts[futs[fut]] = int(cat["entries"])
-
-    # slow fallback: footer reads for models without catalog.json
-    fallback_tasks = []
-    for (mid, mv), s in stats.items():
-      if (mid, mv) in row_counts:
-        continue
-      for k, sz in s["chunks"]:
-        fallback_tasks.append(((mid, mv), k, sz))
-    if fallback_tasks:
-      fallback_counts = defaultdict(int)
-      with ThreadPoolExecutor(max_workers=min(16, len(fallback_tasks))) as pool:
-        futs = {
-          pool.submit(self.parquet_num_rows, bucket, k, sz): (mid, mv)
-          for (mid, mv), k, sz in fallback_tasks
-        }
-        for fut in as_completed(futs):
-          n = fut.result()
-          if n is not None:
-            fallback_counts[futs[fut]] += int(n)
-      row_counts.update(fallback_counts)
-
-    out = []
-    for (mid, mv), s in sorted(stats.items()):
-      rows = row_counts.get((mid, mv), 0)
-      out.append({
-        "bucket": bucket, "model_id": mid, "model_version": mv,
-        "model": f"{mid}/{mv}", "entries": f"{rows:,}", "size": self._fmt_size(s["bytes"]),
-        "chunks": len(s["chunks"]),
-      })
-    return out
 
   def parquet_columns(self, bucket, parquet_key):
     """Return the column names of a Parquet file by reading its footer via range request."""
@@ -1917,218 +1863,67 @@ class IsauraStat:
     i = max(0, min(i, n - 1))
     return sorted_vals[i]
 
-  def _use_chunks(self):
-    """Return True if the fast cloud path (chunk-based counting) should be used."""
-    return self.insp.cloud
-
-  def _collect_objects(self, bucket, model_id, model_version):
-    """List all objects for a model and return (total_bytes, total_gb, chunks, first_chunk_key)."""
-    pref = get_pref(model_id, model_version) + "/"
-    total_bytes = 0
-    chunks = []
-    first_chunk = None
-    for obj in self.insp.iter_object_meta(bucket, pref):
-      total_bytes += int(obj.get("Size") or 0)
-      k = obj.get("Key") or ""
-      if "/chunk_" in k and k.endswith(".parquet"):
-        sz = int(obj.get("Size") or 0)
-        chunks.append((k, sz))
-        if first_chunk is None:
-          first_chunk = k
-    total_gb = round(total_bytes / 1024**3, 6)
-    return (total_bytes, total_gb, chunks, first_chunk)
-
-  def _count_rows_from_chunks(self, bucket, chunks):
-    """Sum row counts across a list of (key, size) chunk tuples in parallel."""
-    total = 0
-    if not chunks:
-      return total
-    with ThreadPoolExecutor(max_workers=min(8, len(chunks))) as pool:
-      futs = {pool.submit(self.insp.parquet_num_rows, bucket, k, sz): k for k, sz in chunks}
-      for fut in as_completed(futs):
-        n = fut.result()
-        if n is not None:
-          total += int(n)
-    return total
-
-  def _process_model(self, bucket, mid, mv, use_chunks):
-    """Build a stats row dict for a single model. Used in local mode."""
-    total_bytes, total_gb, chunks, first_chunk = self._collect_objects(bucket, mid, mv)
-    if use_chunks:
-      # try catalog.json first
-      base = get_base(mid, mv)
-      cat = self.insp.get_json(bucket, f"{base}/{CATALOG_FILE}")
-      if cat and "entries" in cat:
-        mol_count = int(cat["entries"])
-      else:
-        mol_count = self._count_rows_from_chunks(bucket, chunks)
-      idx = None
-    else:
-      idx = self.insp.load_index(bucket, mid, mv)
-      mol_count = len(idx)
-    meta_out = fetch_schema_from_github(mid)
+  def _model_row(self, bucket, mid, mv, info, molecules):
+    """Stats row for one model: counts and sizes from IsauraInspect (S4), plus metadata and columns."""
     cols = None
-    ncols = None
-    if self.include_columns and first_chunk:
-      cols = self.insp.parquet_columns(bucket, first_chunk)
-      ncols = len(cols) if cols else None
+    if self.include_columns and info["chunks"]:
+      cols = self.insp.parquet_columns(bucket, info["chunks"][0][0])
     row = {
-      "bucket": bucket,
-      "model_id": mid,
-      "model_version": mv,
-      "model_key": f"{bucket}:{mid}:{mv}",
-      "model": f"{mid}/{mv}",
-      "molecules": mol_count,
-      "total_bytes": total_bytes,
-      "total_gb": total_gb,
-      "n_columns": ncols,
-      "metadata": meta_out,
+      "bucket": bucket, "model_id": mid, "model_version": mv,
+      "model_key": f"{bucket}:{mid}:{mv}", "model": f"{mid}/{mv}",
+      "molecules": molecules, "total_bytes": info["bytes"],
+      "total_gb": round(info["bytes"] / 1024**3, 6),
+      "n_columns": len(cols) if cols else None, "metadata": fetch_schema_from_github(mid),
     }
     if self.include_column_names:
       row["columns"] = cols
-    return (row, idx)
+    return row
 
-  def _compute_cloud(self, buckets):
-    """Fast cloud path: single LIST, catalog.json for counts, parallel GitHub + column fetches."""
-    generated_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
-    # single LIST per bucket — gather everything
-    model_data = defaultdict(lambda: {"bucket": None, "total_bytes": 0, "chunks": [], "first_chunk": None,
-                                       "catalog_key": None})
-    for b in buckets:
-      for obj in self.insp.iter_object_meta(b, ""):
-        k = obj.get("Key", "")
-        parts = k.split("/")
-        if len(parts) < 2:
-          continue
-        mid, mv = parts[0], parts[1]
-        key = (b, mid, mv)
-        d = model_data[key]
-        d["bucket"] = b
-        sz = int(obj.get("Size") or 0)
-        d["total_bytes"] += sz
-        if k.endswith(f"/{CATALOG_FILE}"):
-          d["catalog_key"] = k
-        elif "/chunk_" in k and k.endswith(".parquet"):
-          d["chunks"].append((k, sz))
-          if d["first_chunk"] is None:
-            d["first_chunk"] = k
-
-    tasks = sorted(model_data.keys())
-    if not tasks:
-      return self._empty_result(generated_at, buckets)
-
-    # parallel: catalog.json + GitHub metadata + parquet columns
-    def _enrich(key):
-      b, mid, mv = key
-      d = model_data[key]
-      # row count from catalog.json or fallback
-      mol_count = 0
-      if d["catalog_key"]:
-        cat = self.insp.get_json(b, d["catalog_key"])
-        if cat and "entries" in cat:
-          mol_count = int(cat["entries"])
-      if not mol_count and d["chunks"]:
-        mol_count = self._count_rows_from_chunks(b, d["chunks"])
-      # GitHub metadata
-      meta_out = fetch_schema_from_github(mid)
-      # columns
-      cols, ncols = None, None
-      if self.include_columns and d["first_chunk"]:
-        cols = self.insp.parquet_columns(b, d["first_chunk"])
-        ncols = len(cols) if cols else None
-      total_bytes = d["total_bytes"]
-      row = {
-        "bucket": b, "model_id": mid, "model_version": mv,
-        "model_key": f"{b}:{mid}:{mv}", "model": f"{mid}/{mv}",
-        "molecules": mol_count, "total_bytes": total_bytes,
-        "total_gb": round(total_bytes / 1024**3, 6),
-        "n_columns": ncols, "metadata": meta_out,
-      }
-      if self.include_column_names:
-        row["columns"] = cols
-      return row
-
-    models = []
-    models_total_by_bucket = defaultdict(int)
-    with ThreadPoolExecutor(max_workers=min(self.max_workers, len(tasks))) as pool:
-      futs = {pool.submit(_enrich, k): k for k in tasks}
-      for fut in as_completed(futs):
-        row = fut.result()
-        models.append(row)
-        models_total_by_bucket[row["bucket"]] += 1
-    models.sort(key=lambda r: (r["bucket"], r["model_id"], r["model_version"]))
-    molecules_total = sum(m["molecules"] for m in models)
-    return {
-      "schema_version": self.schema_version, "producer": self.producer,
-      "generated_at_utc": generated_at, "buckets": buckets,
-      "models_total": len(models), "models_total_by_bucket": dict(models_total_by_bucket),
-      "models": models,
-      "models_per_molecule": {
-        "molecules_total_unique": molecules_total,
-        "min": None, "max": None, "p50": None, "p95": None, "histogram": [],
-      },
-    }
-
-  def _empty_result(self, generated_at, buckets):
-    """Return a zero-filled stats result dict for when no models are found."""
-    return {
-      "schema_version": self.schema_version, "producer": self.producer,
-      "generated_at_utc": generated_at, "buckets": buckets,
-      "models_total": 0, "models_total_by_bucket": {},
-      "models": [],
-      "models_per_molecule": {
-        "molecules_total_unique": 0,
-        "min": None, "max": None, "p50": None, "p95": None, "histogram": [],
-      },
-    }
+  def _models_per_molecule(self, jobs):
+    """Local only: how many models hold each molecule, from each model's index."""
+    per = Counter()
+    for b, mid, mv, _, _ in jobs:
+      per.update(self.insp.load_index(b, mid, mv).keys())
+    return per
 
   def compute(self):
     """Compute and return the full stats report as a dict.
 
-    In cloud mode delegates to _compute_cloud (fast, parallel, catalog.json-based).
-    In local mode iterates models sequentially and reads the full JSON index.
+    Molecule counts and sizes come from IsauraInspect, as for `isaura catalog` (S4). Locally the
+    report also counts how many models hold each molecule (from the indexes).
 
     Returns:
         Dict with schema_version, generated_at_utc, models list, and aggregate stats.
     """
     generated_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
     buckets = self.insp.buckets()
-    use_chunks = self._use_chunks()
-    if use_chunks:
-      return self._compute_cloud(buckets)
-    tasks = []
+    jobs = []
     for b in buckets:
-      for mid, mv in self.insp.iter_models(b):
-        tasks.append((b, mid, mv))
+      listing = self.insp.model_listing(b)
+      counts = self.insp.molecule_counts(b, listing)
+      jobs += [(b, mid, mv, info, counts[(mid, mv)]) for (mid, mv), info in sorted(listing.items())]
     models = []
-    models_per_molecule = Counter()
-    models_total_by_bucket = defaultdict(int)
-    for b, mid, mv in tasks:
-      row, idx = self._process_model(b, mid, mv, False)
-      if idx is not None:
-        for smi in idx.keys():
-          models_per_molecule[smi] += 1
-      models.append(row)
-      models_total_by_bucket[b] += 1
-    counts = sorted(models_per_molecule.values()) if models_per_molecule else []
+    if jobs:
+      with ThreadPoolExecutor(max_workers=min(self.max_workers, len(jobs))) as pool:
+        models = list(pool.map(lambda j: self._model_row(*j), jobs))
+    per = Counter() if self.insp.cloud else self._models_per_molecule(jobs)
+    counts = sorted(per.values())
     hist = Counter(counts)
-    hist_out = [{"models": k, "molecules": v} for k, v in sorted(hist.items(), key=lambda x: x[0])]
-    molecules_total = sum((m["molecules"] for m in models))
     return {
       "schema_version": self.schema_version,
       "producer": self.producer,
       "generated_at_utc": generated_at,
       "buckets": buckets,
       "models_total": len(models),
-      "models_total_by_bucket": dict(models_total_by_bucket),
+      "models_total_by_bucket": dict(Counter(m["bucket"] for m in models)),
       "models": models,
       "models_per_molecule": {
-        "molecules_total_unique": len(models_per_molecule) if models_per_molecule else molecules_total,
+        "molecules_total_unique": len(per) if per else sum(m["molecules"] for m in models),
         "min": min(counts) if counts else None,
         "max": max(counts) if counts else None,
         "p50": self._percentile(counts, 50),
         "p95": self._percentile(counts, 95),
-        "histogram": hist_out,
+        "histogram": [{"models": k, "molecules": v} for k, v in sorted(hist.items())],
       },
     }
 

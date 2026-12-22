@@ -203,6 +203,11 @@ class ReadProgress:
       )
 
 
+def _cell(v):
+  """Table cell text; whole numbers get thousands separators."""
+  return f"{v:,}" if isinstance(v, int) and not isinstance(v, bool) else str(v)
+
+
 def make_table(title, cols, rows):
   """Build a Rich Table from a list of column specs and row dicts.
 
@@ -218,5 +223,5 @@ def make_table(title, cols, rows):
   for c in cols:
     t.add_column(c["name"], justify=c.get("justify", "left"), style=c.get("style", ""))
   for r in rows:
-    t.add_row(*[str(r.get(c["key"], "")) for c in cols])
+    t.add_row(*[_cell(r.get(c["key"], "")) for c in cols])
   return t

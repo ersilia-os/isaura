@@ -639,7 +639,7 @@ def test_c16_inspect_and_stats_keep_v1_and_v10_apart(project):
   own = chunk_keys(project["store"], b, NARROW, v)
   assert own and not set(own) & set(chunk_keys(project["store"], b, NARROW, v + "0"))
   assert [m["chunks"] for m in insp.inspect_models(b)] == [len(own)]
-  _, _, chunks, _ = IsauraStat(project_name=b)._collect_objects(b, NARROW, v)
+  chunks = IsauraStat(project_name=b).insp.model_listing(b)[(NARROW, v)]["chunks"]
   assert sorted(k for k, _ in chunks) == sorted(own)
 
 
@@ -1729,3 +1729,26 @@ def test_s5_failed_upload_is_tried_once_and_named(project, monkeypatch, tmp_path
   with pytest.raises(RuntimeError, match="bloom filter upload to .*bloom.pkl failed: simulated outage"):
     bi.persist()
   assert calls == ["m/v1/tranches/bloom.pkl"]  # boto retries each request; isaura adds no loop
+
+
+# --- S4: catalog and stats count and size the same way ---------------------------------------------
+def test_s4_catalog_and_stats_agree_and_fall_back_to_footers(project):
+  from isaura.manage import IsauraInspect, IsauraStat
+  b, v, store = project["bucket"], project["version"], project["store"]
+  write(NARROW, v, b, narrow_rows(range(5)))
+  write(NARROW, v, b, narrow_rows(range(5, 8)))  # a second write session: a second chunk
+  row = IsauraInspect(project_name=b).inspect_models(b)[0]
+  stat = IsauraStat(project_name=b, include_columns=False).compute()["models"][0]
+  assert row["entries"] == stat["molecules"] == catalog_entries(store, b, NARROW, v) == 8
+  listed = sum(o["Size"] for o in store.list_keys(b, f"{NARROW}/{v}/"))
+  assert stat["total_bytes"] == listed  # every file of the model, as catalog's size
+  store.client.delete_object(Bucket=b, Key=f"{get_base(NARROW, v)}/{CATALOG_FILE}")
+  assert IsauraInspect(project_name=b).inspect_models(b)[0]["entries"] == 8  # from the chunk footers
+
+
+def test_s4_a_model_id_limits_the_listing(project):
+  from isaura.manage import IsauraInspect
+  b, v = project["bucket"], project["version"]
+  write(NARROW, v, b, narrow_rows(range(3)))
+  assert IsauraInspect(model_id="_", model_version="_").inspect_models(b) == []  # ersilia's call
+  assert [r["model"] for r in IsauraInspect(model_id=NARROW).inspect_models(b)] == [f"{NARROW}/{v}"]

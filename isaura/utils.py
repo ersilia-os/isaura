@@ -201,6 +201,32 @@ def hive_prefix(base):
   return f"{base}/data"
 
 
+def is_chunk_key(key):
+  """True for a stored chunk file, .../chunk_<n>.parquet (S4: the one place that decides)."""
+  return key.endswith(".parquet") and "/chunk_" in key
+
+
+def chunk_index(key):
+  """The n of .../chunk_<n>.parquet, or None."""
+  try:
+    return int(key.rsplit("/chunk_", 1)[1].split(".")[0])
+  except (IndexError, ValueError):
+    return None
+
+
+def chunk_order(key):
+  """Sort key: by chunk number, oldest first (P8 numbers grow with time); unnumbered last."""
+  n = chunk_index(key)
+  return (n is None, n or 0, key)
+
+
+def list_chunks(store, bucket, base):
+  """[(key, size)] of a model's chunk files under base (e.g. "eos1234/v1/tranches"), oldest first."""
+  objs = store.list_keys(bucket, f"{hive_prefix(base.strip('/'))}/")
+  return sorted(((o["Key"], int(o.get("Size") or 0)) for o in objs if is_chunk_key(o["Key"])),
+                key=lambda ks: chunk_order(ks[0]))
+
+
 def get_files_glob(bucket, base):
   """Return an S3 glob URI matching all Parquet chunk files for a model."""
   return f"s3://{bucket}/{base}/*/chunk_*.parquet"

@@ -132,24 +132,26 @@ def test_7_destroy_project(cfg, state):
 def test_8_stats_writes_model_sizes(monkeypatch, tmp_path):
   from isaura.cli import cli as isaura_cli
 
-  class FakeInspect:
+  from isaura.manage import IsauraInspect
+
+  class FakeInspect(IsauraInspect):  # real listing and counting (S4), fake storage
     def __init__(self, *args, **kwargs):
-      self.cloud = kwargs.get("cloud", False)
+      super().__init__(cloud=kwargs.get("cloud", False))
 
     def buckets(self):
       return ["isaura-test"]
-
-    def iter_models(self, bucket):
-      yield "eos3b5e", "v1"
 
     def load_index(self, bucket, model_id, model_version):
       return {"A": [1, 1], "B": [1, 1]}
 
     def iter_object_meta(self, bucket, prefix=""):
       return iter([
-        {"Key": f"{prefix}/tranches/data/chunk_1.parquet", "Size": 1073741824},
-        {"Key": f"{prefix}/tranches/index.json", "Size": 512},
+        {"Key": "eos3b5e/v1/tranches/data/chunk_1.parquet", "Size": 1073741824},
+        {"Key": "eos3b5e/v1/tranches/index.json", "Size": 512},
       ])
+
+    def parquet_num_rows(self, bucket, key, size=None):
+      return 2  # no catalog.json: counted from the chunk footer
 
     def parquet_columns(self, bucket, parquet_key):
       return ["input", "mol_weight"]
@@ -173,6 +175,7 @@ def test_8_stats_writes_model_sizes(monkeypatch, tmp_path):
   assert data["models_total"] == 1
   assert data["models"][0]["total_bytes"] == 1073742336
   assert data["models"][0]["total_gb"] == 1.000000
+  assert data["models"][0]["molecules"] == 2 and data["models"][0]["n_columns"] == 2
 
 
 # ---------------------------------------------------------------------------
