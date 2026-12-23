@@ -460,6 +460,14 @@ AWS migration, where writes go to S3 over the network (about 25 s and $0.03 of d
 write at 100 Mbit/s), and measure it there. The real fix for small writes is uploading only each
 write's own rows, a file-format change to decide separately.
 
+**WS3.3. Why pulls use more memory.** *Open, revisit in workstream 4.* Narrow `pull_full` peak
+memory (bisect on the bench, one run per commit): 1,478 MB at `ws1-done` → 1,671 MB at 7e53afa (C11:
+pull keeps the names of the molecules it adds, to tag them for `persist`; a bug fix) → 1,874 MB at
+7fe99c6 (S2/S3 writer core; cause not found). `merge_access_records` now takes molecule names plus
+one access value instead of one dict per molecule (same file, byte for byte; tests
+`test_ws3_access_file_*`), but the peak is earlier, while rows are buffered: 1,820 → 1,840 MB.
+Putting back `gc.collect()` after each chunk gave 1,797 MB (−2%): not done.
+
 **WS3.4. Bloom check per row stays.** *Decided: no change.* Checking 1.35 M molecules one by one
 takes 3 s (about 4% of a narrow full write, under 1% of a wide one); pybloom_live has no batch check,
 so a faster one means a new filter file format.

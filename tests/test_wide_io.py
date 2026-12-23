@@ -1751,21 +1751,36 @@ def test_s3_flushing_pieces_writes_the_same_file_as_one_frame(tmp_path, ncols):
   assert list(outs[1][1]["input"]) == list(df["input"])
 
 
-def test_s2_access_file_written_in_pieces_matches_one_dump(tmp_path):
-  # Saved 50,000 records at a time; the file must match one json.dumps, newest tag winning.
+def _old_merge(old, records):
+  """access.json as the pre-WS3.3 merge wrote it: one dict per molecule, newest tag wins."""
+  import json
+  new = {r["input"]: r for r in records}
+  return json.dumps([r for r in old if r.get("input") and r["input"] not in new] + list(new.values()))
+
+
+@pytest.mark.parametrize("n_old,new_inputs", [
+  (0, []),
+  (0, ["a", "b", "a"]),  # repeats keep first-seen order
+  (120_001, ["s7", "z", "s7"]),  # replaces an old tag; pieces straddle old and new records
+  (49_999, [f"n{i}" for i in range(60_000)]),
+  (100_000, [f"s{i}" for i in range(99_990, 100_010)]),
+])
+def test_ws3_access_file_matches_the_dict_merge(tmp_path, n_old, new_inputs):
+  """Names plus one access value write the same access.json, byte for byte, as one dict per molecule."""
   import json
   from isaura.write import merge_access_records
   store, key = LocalStore(str(tmp_path / "s")), "m/v1/tranches/access.json"
   work = tmp_path / "w"
   work.mkdir()
-  merge_access_records(store, "b", "m/v1/tranches", str(work), [])
-  assert open(store._path("b", key)).read() == "[]"
-  old = [{"input": f"s{i}", "access": "public"} for i in range(120_001)]
-  merge_access_records(store, "b", "m/v1/tranches", str(work), old)
-  new = [{"input": "s7", "access": "private"}, {"input": "z", "access": "private"}]
-  merge_access_records(store, "b", "m/v1/tranches", str(work), new)
-  expected = [r for r in old if r["input"] != "s7"] + new
-  assert open(store._path("b", key)).read() == json.dumps(expected)
+  old = [{"input": f"s{i}", "access": "public"} for i in range(n_old)]
+  if n_old:
+    path = store._path("b", key)
+    os.makedirs(os.path.dirname(path))
+    with open(path, "w") as f:
+      json.dump(old, f)
+  merge_access_records(store, "b", "m/v1/tranches", str(work), new_inputs, "private")
+  expected = _old_merge(old, [{"input": m, "access": "private"} for m in new_inputs])
+  assert open(store._path("b", key)).read() == expected
 
 
 def _old_or_error(fn):

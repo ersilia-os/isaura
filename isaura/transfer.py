@@ -149,9 +149,8 @@ class _BaseTransfer:
         if nns_enabled():  # S9: otherwise keep no copy of every molecule
           apprx_inputs.extend(chunk[mol_col].astype(str).tolist())
     # C11: tag pulled molecules with the local bucket's access so they can be persisted later.
-    records = [{"input": i, "access": access} for i in added_inputs]
     with console.status("Storing to local MinIO...", spinner="dots"):
-      wt.finalize(access_records=records)
+      wt.finalize(access_inputs=added_inputs, access=access)
     if apprx_inputs:
       try:
         post_apprx(pd.DataFrame({"input": apprx_inputs}), self.collection)
@@ -248,11 +247,11 @@ class _BaseTransfer:
     # Each bucket gets only the access tags of the molecules routed to it.
     tags = {"priv": [], "pub": []}
     for inp, r in route.items():
-      tags[r].append({"input": inp, "access": "private" if r == "priv" else "public"})
+      tags[r].append(inp)
     if w_priv:
-      w_priv.finalize(access_records=tags["priv"])
+      w_priv.finalize(access_inputs=tags["priv"], access="private")
     if w_pub:
-      w_pub.finalize(access_records=tags["pub"])
+      w_pub.finalize(access_inputs=tags["pub"], access="public")
     total = tp + tu
     if total > 0 and nns_enabled():
       try:

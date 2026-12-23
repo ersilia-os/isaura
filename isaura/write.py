@@ -395,20 +395,31 @@ class ChunkState:
       remaining -= take
 
 
-def merge_access_records(store, bucket, base, tmpdir, records):
-  """Add access tags ({"input", "access"}) to a model's access.json; a molecule's newest tag wins (S2)."""
+def merge_access_records(store, bucket, base, tmpdir, inputs, access):
+  """Tag molecules `inputs` with `access` in a model's access.json; a molecule's newest tag wins (S2).
+
+  WS3.3: takes names, not one dict per molecule; records are built 50,000 at a time while saving."""
   key = f"{base}/{ACCESS_FILE}"
   local = os.path.join(tmpdir, ACCESS_FILE)
-  new = {r["input"]: r for r in records}
+  new = list(dict.fromkeys(inputs))  # first-seen order, no repeats
+  new_set = set(new)
   old = []
   if download_if_exists(store, bucket, key, local):
     with open(local, encoding="utf-8") as f:
       old = json.load(f)
-  merged = [r for r in old if r.get("input") and r["input"] not in new] + list(new.values())
+  old = [r for r in old if r.get("input") and r["input"] not in new_set]
+  n_old, total = len(old), len(old) + len(new)
+
+  def piece(i):
+    if i + 50_000 <= n_old:
+      return old[i : i + 50_000]
+    tail = [{"input": m, "access": access} for m in new[max(i - n_old, 0) : i + 50_000 - n_old]]
+    return old[i:n_old] + tail if i < n_old else tail
+
   with open(local, "w", encoding="utf-8") as f:  # fast C encoder (dumps), in pieces so the text is never whole in memory
     f.write("[")
-    for i in range(0, len(merged), 50_000):
-      f.write((", " if i else "") + json.dumps(merged[i : i + 50_000])[1:-1])
+    for i in range(0, total, 50_000):
+      f.write((", " if i else "") + json.dumps(piece(i))[1:-1])
     f.write("]")
   store.upload_file(local, bucket, key)
 
@@ -473,7 +484,7 @@ class WriteCore:
     if checkpoint:
       self.pending.checkpoint()  # P9: the filter is uploaded only after the rows it covers
 
-  def finalize(self, access_records=None):
+  def finalize(self, access_inputs=None, access=None):
     """Store the remaining rows, then the Bloom filter, indexes, access tags and catalog.json.
 
     Returns the model's molecule count after this write. The writer stays usable for another write
@@ -484,8 +495,8 @@ class WriteCore:
     build_location_index(getattr(self.chunk_state, "loc_sink", None), self.store, self.bucket, self.base)
     self.pending.commit(everything=True)  # every row is uploaded by now
     self.bi.persist()
-    if access_records:
-      merge_access_records(self.store, self.bucket, self.base, self.tmpdir, access_records)
+    if access_inputs:
+      merge_access_records(self.store, self.bucket, self.base, self.tmpdir, access_inputs, access)
     entries = len(self.bi.index) if self.bi.index is not None else len(self.bi.sbf)
     chunks = len(self.chunk_state._list_chunks())
     upload_catalog_json(self.store, self.bucket, self.base, entries, chunks, self.tmpdir, self.output_dimension)
@@ -542,10 +553,10 @@ class _SinkWriter:
     self.last_added_inputs = [] if df is None or df.empty else self.core.add(df)[0]
     return len(self.last_added_inputs)
 
-  def finalize(self, access_records=None):
+  def finalize(self, access_inputs=None, access=None):
     """Store the rest and finish the model (see WriteCore.finalize); a sink is used once."""
     try:
-      self.core.finalize(access_records)
+      self.core.finalize(access_inputs, access)
     finally:
       self.core.close()
 
@@ -694,7 +705,7 @@ class IsauraWriter:
     finally:
       if progress is not None:
         progress.__exit__(None, None, None)
-    entries = self.core.finalize([{"input": i, "access": self.access} for i in new])
+    entries = self.core.finalize(new, self.access)
     actual_new = entries - old_entries
     actual_dupes = rows_in - blanks - actual_new
     dupes_str = f", [dim]{actual_dupes} duplicates skipped[/dim]" if actual_dupes else ""
