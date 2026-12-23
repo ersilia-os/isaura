@@ -451,6 +451,15 @@ Benchmark (one run each, same entries and chunks), ws2 → now: narrow full writ
 narrow full pull 106.5 s → 90.1 s; wide full write 439 s → 179 s; wide full pull 427 s → 158 s.
 Memory unchanged (±5%).
 
+**WS3.2. Reuse local copies of metadata files on writes.** *Parked* (23 December 2026). A cache
+keyed by ETag cut small-write downloads by 95% (20 small writes: 6,045 → 300 MB) but not their time
+(narrow 204 → 215 s, wide 211 → 218 s, one run each, within noise): the store is on the same machine,
+so the three downloads cost 0.9 s of a 11–12 s write. About 7 s is uploading `access.json`,
+`index.sqlite` and the Bloom filter (316 MB), and about 3 s is rewriting them. Bring it back in the
+AWS migration, where writes go to S3 over the network (about 25 s and $0.03 of downloads per small
+write at 100 Mbit/s), and measure it there. The real fix for small writes is uploading only each
+write's own rows, a file-format change to decide separately.
+
 **WS3.4. Bloom check per row stays.** *Decided: no change.* Checking 1.35 M molecules one by one
 takes 3 s (about 4% of a narrow full write, under 1% of a wide one); pybloom_live has no batch check,
 so a faster one means a new filter file format.
