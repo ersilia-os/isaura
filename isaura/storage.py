@@ -4,6 +4,7 @@ import boto3
 import duckdb
 import json
 import os
+import re
 import requests
 import threading
 import uuid
@@ -207,6 +208,22 @@ class MinioStore:
     )
     if not self.ping(self.client):
       raise IsauraError(f"Cannot reach the store at {self.endpoint}.")
+
+  supports_cache = True  # head() and cache_id() below (isaura.cache)
+
+  def head(self, bucket, key):
+    """{"etag", "metadata"} of an object, or None if it does not exist; other errors raise."""
+    try:
+      r = self.client.head_object(Bucket=bucket, Key=key)
+    except ClientError as e:
+      if e.response.get("Error", {}).get("Code") in ("404", "NoSuchKey", "NotFound"):
+        return None
+      raise
+    return {"etag": r["ETag"], "metadata": r.get("Metadata") or {}}
+
+  def cache_id(self):
+    """Folder name for this store in the local cache (host and port of its endpoint)."""
+    return re.sub(r"[^A-Za-z0-9.-]", "_", self.endpoint.split("://", 1)[-1].strip("/"))
 
   def ping(self, store):
     """Return True if the MinIO health endpoint responds with 200, False otherwise."""

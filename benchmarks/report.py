@@ -18,7 +18,7 @@ from bench import CASES  # noqa: E402  (bench.py has no third-party imports at m
 
 CASE_ORDER = [c.name for c in CASES]
 KINDS = ["narrow", "wide"]
-COST_CASES = ["read_cloud_1k", "read_cloud_10k", "pull_full", "push"]  # cases that talk to the remote store
+COST_CASES = ["read_cloud_1k", "read_cloud_1k_warm", "read_cloud_10k", "pull_full", "push"]  # cases that talk to the remote store
 
 
 def num(r, col):
@@ -98,8 +98,8 @@ def present_cases(agg):
 
 FAMILIES = [
   ("Writes", ["write_full", "write_20x1k"]),
-  ("Local reads", ["read_1k", "read_10k", "read_100k", "read_full", "read_full_csv"]),
-  ("Cloud reads, push and pull", ["read_cloud_1k", "read_cloud_10k", "push", "pull_full", "pull_remote_full"]),
+  ("Local reads", ["read_1k", "read_1k_warm", "read_10k", "read_100k", "read_full", "read_full_csv"]),
+  ("Cloud reads, push and pull", ["read_cloud_1k", "read_cloud_1k_warm", "read_cloud_10k", "push", "pull_full", "pull_remote_full"]),
 ]
 KIND_COLOR = {"narrow": "plum", "wide": "blue"}
 GRID_HEIGHT = 0.6  # 3-row grids are unreadable at stylia's default height for slides
@@ -170,7 +170,7 @@ def figure_grid(stylia, agg, stages, cases, kind, metric, ylabel, path, style):
 def figure_speedup(stylia, agg, stages, path):
   """Reference median time / stage median time: every case on one scale, one panel per family."""
   base = stages[0]
-  pal = stylia.CategoricalPalette("ersilia").get(5)
+  pal = stylia.CategoricalPalette("ersilia").get(max(len(c) for _, c in FAMILIES))
   fig, axs = stylia.create_figure(len(KINDS), len(FAMILIES), height=GRID_HEIGHT)
   for r, kind in enumerate(KINDS):
     for c, (family, cases) in enumerate(FAMILIES):

@@ -49,6 +49,7 @@ class Case:
   repeat: int = 1
   env: dict = field(default_factory=dict)
   opt_in: bool = False
+  warm: bool = False  # one untimed run first, so the read cache (WS4.1) holds the model's small files
 
 
 CASES = [
@@ -59,7 +60,9 @@ CASES = [
   Case("read_100k", "read_api", "sample_100000.csv", WRITE, prepare="present"),
   Case("read_full", "read_stream", "all.csv", WRITE, prepare="present"),
   Case("read_full_csv", "read_csv", "all.csv", WRITE, prepare="present"),
+  Case("read_1k_warm", "read_api", "sample_1000.csv", WRITE, prepare="present", repeat=3, warm=True),
   Case("read_cloud_1k", "read_api", "sample_1000.csv", MIRROR, target="cloud", repeat=3),
+  Case("read_cloud_1k_warm", "read_api", "sample_1000.csv", MIRROR, target="cloud", repeat=3, warm=True),
   Case("read_cloud_10k", "read_api", "sample_10000.csv", MIRROR, target="cloud"),
   # push reads the local "public" bucket (DEFAULT_BUCKET_NAME) but always writes cloud isaura-public.
   Case("push", "push", "", WRITE, prepare="wipe_cloud_push", env={"DEFAULT_BUCKET_NAME": WRITE, "DEFAULT_PRIVATE_BUCKET_NAME": "bench-none"}),
@@ -411,12 +414,19 @@ def run_one(case, kind, rep, log_dir, rss_cap):
   result_path = BENCH_DIR / "tmp" / f"result_{os.getpid()}.json"
   result_path.parent.mkdir(parents=True, exist_ok=True)
   result_path.unlink(missing_ok=True)
+  # Cold by default: the read cache (WS4.1) starts empty, so numbers stay comparable with older stages.
+  env = case_env(case)
+  shutil.rmtree(env.get("ISAURA_CACHE_DIR", Path(env["HOME"]) / "isaura" / "isaura-cache"), ignore_errors=True)
+  if case.warm:
+    subprocess.run([sys.executable, __file__, "_child", json.dumps(spec), str(result_path)],
+                   env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=str(BENCH_DIR), check=True)
+    result_path.unlink(missing_ok=True)
   before = {s: scrape(s) for s in SERVERS}
   net0 = netdev() if case.target == "remote" else None
   log = open(log_dir / f"{kind}_{case.name}_{rep}.log", "w")
   t0 = time.perf_counter()
   p = subprocess.Popen([sys.executable, __file__, "_child", json.dumps(spec), str(result_path)],
-                       env=case_env(case), stdout=log, stderr=subprocess.STDOUT, cwd=str(BENCH_DIR))
+                       env=env, stdout=log, stderr=subprocess.STDOUT, cwd=str(BENCH_DIR))
   killed = []
   done = threading.Event()
 

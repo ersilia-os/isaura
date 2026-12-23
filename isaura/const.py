@@ -148,6 +148,12 @@ MINIO_PRIV_CLOUD_SK = _str("MINIO_PRIV_CLOUD_SK")
 # Temp folder (ISAURA_TEMP_DIR); created on first use by utils.make_temp, not at import.
 TEMP_DIR = _str("STORE_DIRECTORY", os.path.join(Path.home(), "isaura", "isaura-temp"))  # setting: ISAURA_TEMP_DIR
 
+# Local copies of small files reused by reads while unchanged (WS4.1); ISAURA_CACHE_MAX_GB=0 turns them off.
+CACHE_DIR = _str("CACHE_DIR", os.path.join(Path.home(), "isaura", "isaura-cache"))
+CACHE_MAX_GB = _float("CACHE_MAX_GB", 2.0)
+# Threads that format CSV batches for `isaura read -o` (WS4.4); output order is unchanged.
+CSV_WRITE_WORKERS = _int("CSV_WRITE_WORKERS", min(4, os.cpu_count() or 1))
+
 # Wide-model chunk size. 10k rows keeps per-chunk RAM bounded (e.g. 10k x 3200
 # float64 cols ~= 250MB vs ~2.5GB at 100k), which the read/pull path relies on.
 MAX_ROWS_PER_FILE = _int("MAX_ROWS_PER_FILE", 10000)

@@ -1893,3 +1893,33 @@ def test_ws4_reorder_first_piece_with_blank_text_column(monkeypatch):
   pieces = [pd.DataFrame({"input": ["a"], "d": [None]}), pd.DataFrame({"input": ["b"], "d": ["text"]})]
   out = pd.concat(list(reader._reorder_external(["a", "b"], "input", iter(pieces), batch_size=10)))
   assert list(out["d"]) == [None, "text"]
+
+
+# --- WS4.4: CSV batches are formatted on threads and written in order --------------------------------
+
+
+def test_ws4_threaded_csv_is_byte_identical(tmp_path):
+  from isaura.progress import StreamingCsvSink
+
+  batches = []
+  for i in range(30):
+    text = [f"s{i}_{j}" for j in range(50)]
+    if i % 4 == 1:
+      text[3] = 'needs, "quotes"'  # this batch is written with quoting
+    batches.append(pa.table({
+      "input": text,
+      "x": pa.array([None if j % 7 == 0 else j * 0.25 for j in range(50)], pa.float32()),
+      "n": pa.array([None if j % 5 == 0 else i * 100 + j for j in range(50)], pa.int64()),
+    }))
+
+  def write(workers):
+    path = tmp_path / f"out_{workers}.csv"
+    with StreamingCsvSink(str(path), workers=workers) as s:
+      for b in batches:
+        s.write_table(b)
+    assert s.rows_written == 1500
+    return path.read_bytes()
+
+  one = write(1)
+  assert one.count(b"\n") == 1501 and b'"needs, ""quotes"""' in one
+  assert write(4) == one and write(8) == one

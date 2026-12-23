@@ -18,6 +18,7 @@ from isaura.const import (
   WIDE_REORDER_MIN_FREE_MB, WIDE_STREAM_DENSE_BATCH_ROWS, WIDE_STREAM_DOWNLOAD_WORKERS,
   WIDE_STREAM_PREFETCH_FILES,
 )
+from isaura import cache as _cache
 from isaura.errors import IsauraError
 from isaura.logging import logger
 from isaura.metadata import fetch_schema_from_github
@@ -62,7 +63,7 @@ class IsauraChecker(AbstractContextManager):
     self.local_dir = make_temp("isaura_checker_")
     bind_temp_dirs(self, self.local_dir)
     self.bi = BloomIndex(
-      self.store, self.bucket, self.base_prefix, self.local_dir, bloom_filename=bloom_filename
+      self.store, self.bucket, self.base_prefix, self.local_dir, bloom_filename=bloom_filename, cache=True
     )
 
   def seen(self, v):
@@ -153,6 +154,7 @@ class IsauraReader:
       self.tmpdir,
       bloom_filename=BLOOM_FILENAME,
       load_index=False,
+      cache=True,
     )
     # C6: layout from the stored catalog.json first, GitHub only as a fallback.
     self.output_dimension = resolve_output_dimension(
@@ -428,7 +430,8 @@ class IsauraReader:
   def _compute_wide_locations(self, wanted):
     local = os.path.join(self.tmpdir, f"index_{uuid.uuid4().hex}.sqlite")
     try:
-      self.store.download_file(self.bucket, f"{self.base}/{INDEX_SQLITE_FILE}", local)
+      if not _cache.download(self.store, self.bucket, f"{self.base}/{INDEX_SQLITE_FILE}", local):  # WS4.1
+        raise FileNotFoundError(INDEX_SQLITE_FILE)
     except Exception:
       logger.debug("[read] no index.sqlite — full scan")
       return None

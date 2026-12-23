@@ -1,3 +1,7 @@
+import io
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.csv as pa_csv
@@ -9,6 +13,8 @@ from rich.progress import (
 )
 from rich.table import Table
 
+from isaura.const import CSV_WRITE_WORKERS
+
 
 _CSV_SPECIAL = r'[,"\r\n]'
 
@@ -17,6 +23,12 @@ def _csv_name(name):
   """Quote a header name only if it contains a comma, quote or newline."""
   name = str(name)
   return '"' + name.replace('"', '""') + '"' if any(ch in name for ch in ',"\r\n') else name
+
+
+def _format_csv(table, opts):
+  buf = io.BytesIO()
+  pa_csv.write_csv(table, buf, write_options=opts)
+  return buf.getvalue()
 
 
 def _needs_quoting(table):
@@ -37,17 +49,22 @@ class StreamingCsvSink:
 
   Writes the header only once (on the first write_table call) and appends
   subsequent batches without re-writing it. Used to stream large result sets
-  to disk without holding everything in memory.
+  to disk without holding everything in memory. WS4.4: batches are formatted on
+  `workers` threads (pyarrow releases the GIL) and written in order.
 
   Args:
       path: File path to write the CSV to.
+      workers: Formatting threads; None -> CSV_WRITE_WORKERS.
   """
 
-  def __init__(self, path):
+  def __init__(self, path, workers=None):
     self._path = path
     self._fp = None
     self._header_written = False
     self.rows_written = 0
+    self._workers = max(1, CSV_WRITE_WORKERS if workers is None else workers)
+    self._pool = None
+    self._pending = deque()
 
   def __enter__(self):
     self._fp = open(self._path, "wb")
@@ -57,8 +74,20 @@ class StreamingCsvSink:
     self.close()
 
   def close(self):
-    if self._fp is not None and not self._fp.closed:
-      self._fp.close()
+    try:
+      if self._fp is not None and not self._fp.closed:
+        self._drain(0)
+    finally:
+      if self._pool is not None:
+        self._pool.shutdown(wait=True, cancel_futures=True)
+        self._pool = None
+      if self._fp is not None and not self._fp.closed:
+        self._fp.close()
+
+  def _drain(self, keep):
+    """Write finished batches, in order, until at most `keep` are pending."""
+    while len(self._pending) > keep:
+      self._fp.write(self._pending.popleft().result())
 
   def write_table(self, table):
     """Append a PyArrow Table to the CSV, writing the header only on the first call."""
@@ -70,7 +99,10 @@ class StreamingCsvSink:
     # "needed" quotes every text value, so use it only for batches whose values require it.
     style = "needed" if _needs_quoting(table) else "none"
     opts = pa_csv.WriteOptions(include_header=False, quoting_style=style)
-    pa_csv.write_csv(table, self._fp, write_options=opts)
+    if self._pool is None:
+      self._pool = ThreadPoolExecutor(max_workers=self._workers)
+    self._pending.append(self._pool.submit(_format_csv, table, opts))
+    self._drain(self._workers)  # bounds memory: at most `workers` formatted batches wait
     self.rows_written += table.num_rows
     self._header_written = True
 

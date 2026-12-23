@@ -1806,3 +1806,77 @@ def test_s1_copy_reads_through_the_reader(project, model, rows):
     assert c.copy() == (0, 6)
   ids = [mol(i) for i in range(6)]
   pd.testing.assert_frame_equal(read(model, v, LOCAL_PUB, ids), read(model, v, b, ids))
+
+
+# --- WS4.1: reads reuse local copies of unchanged small files ----------------------------------------
+
+
+def _record_downloads(monkeypatch):
+  from isaura.storage import MinioStore
+
+  keys, orig = [], MinioStore.download_file
+
+  def recording(self, bucket, key, local):
+    keys.append(key)
+    return orig(self, bucket, key, local)
+
+  monkeypatch.setattr(MinioStore, "download_file", recording)
+  return keys
+
+
+SMALL = ("bloom.pkl", "index.sqlite")
+
+
+def test_ws4_read_reuses_unchanged_small_files(project, monkeypatch, tmp_path):
+  monkeypatch.setattr("isaura.cache.CACHE_DIR", str(tmp_path / "cache"))
+  b, v = project["bucket"], project["version"]
+  write(WIDE, v, b, wide_rows(range(0, 30)))
+  keys = _record_downloads(monkeypatch)
+  query = [mol(i) for i in (3, 0, 12, 3)]
+  first = read(WIDE, v, b, query)
+  assert sorted(k.rsplit("/", 1)[-1] for k in keys if k.endswith(SMALL)) == sorted(SMALL)
+  keys.clear()
+  second = read(WIDE, v, b, query)
+  assert not [k for k in keys if k.endswith(SMALL)], keys  # unchanged: served locally
+  pd.testing.assert_frame_equal(first, second)
+  assert (os.stat(tmp_path / "cache").st_mode & 0o777) == 0o700  # lists molecules: owner only
+
+  write(WIDE, v, b, wide_rows(range(30, 40)))  # new versions of both files
+  keys.clear()
+  third = read(WIDE, v, b, [mol(35), mol(3)])
+  assert sorted(k.rsplit("/", 1)[-1] for k in keys if k.endswith(SMALL)) == sorted(SMALL)
+  assert list(third["key"]) == ["key0035", "key0003"]
+
+
+def test_ws4_cache_off_downloads_every_time(project, monkeypatch, tmp_path):
+  monkeypatch.setattr("isaura.cache.CACHE_DIR", str(tmp_path / "cache"))
+  monkeypatch.setattr("isaura.cache.CACHE_MAX_GB", 0)
+  b, v = project["bucket"], project["version"]
+  write(WIDE, v, b, wide_rows(range(0, 10)))
+  keys = _record_downloads(monkeypatch)
+  read(WIDE, v, b, [mol(1)])
+  read(WIDE, v, b, [mol(1)])
+  assert sum(k.endswith("index.sqlite") for k in keys) == 2
+  assert not os.path.exists(tmp_path / "cache")
+
+
+def test_ws4_cache_keeps_one_version_per_file_and_evicts_oldest(tmp_path, monkeypatch):
+  from isaura import cache
+
+  monkeypatch.setattr("isaura.cache.CACHE_DIR", str(tmp_path / "cache"))
+  monkeypatch.setattr("isaura.cache.CACHE_MAX_GB", 2.5 / 1024)  # 2.5 MB
+
+  class S:
+    def cache_id(self):
+      return "fake"
+
+  src = tmp_path / "f"
+  src.write_bytes(b"x" * 1024**2)  # 1 MB
+  d = tmp_path / "cache" / "fake" / "b" / "m"
+  cache._keep(str(src), S(), "b", "m/a", "e1")
+  cache._keep(str(src), S(), "b", "m/a", "e2")  # a new version replaces the old one
+  assert os.listdir(d) == [os.path.basename(cache._entry(S(), "b", "m/a", "e2"))]
+  os.utime(cache._entry(S(), "b", "m/a", "e2"), (1, 1))  # least recently used
+  cache._keep(str(src), S(), "b", "m/b", "e1")
+  cache._keep(str(src), S(), "b", "m/c", "e1")  # 3 MB > 2.5 MB: the oldest goes
+  assert sorted(n.split(".")[0] for n in os.listdir(d)) == ["b", "c"]

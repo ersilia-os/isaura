@@ -17,6 +17,7 @@ from isaura.logging import logger
 from isaura.metadata import output_dimension_from_metadata
 from isaura.utils import chunk_index, list_chunks
 from isaura.storage import _S3RangeFile, download_if_exists, upload_or_raise
+from isaura import cache as _cache
 import contextlib
 
 
@@ -53,6 +54,7 @@ class BloomIndex:
     error_rate=1e-14,
     initial_capacity=1000000,
     load_index=True,
+    cache=False,
   ):
     self.store = store
     self.bucket = bucket
@@ -64,7 +66,8 @@ class BloomIndex:
     os.makedirs(local_dir, exist_ok=True)
     # P6: only "not found" means a new store; any other download or unpickle error raises, so a
     # transient failure never yields an empty filter that persist() would upload over the real one.
-    if download_if_exists(self.store, self.bucket, self.bloom_key, self.local_bloom):
+    get = _cache.download if cache else download_if_exists  # WS4.1: readers reuse unchanged local copies
+    if get(self.store, self.bucket, self.bloom_key, self.local_bloom):
       with open(self.local_bloom, "rb") as f:
         self.sbf = pickle.load(f)
       logger.debug(f"loaded bloom {self.bucket}/{self.bloom_key}")
@@ -74,7 +77,7 @@ class BloomIndex:
       )
       logger.debug("created new bloom")
     if load_index:
-      if download_if_exists(self.store, self.bucket, self.index_key, self.local_index):
+      if get(self.store, self.bucket, self.index_key, self.local_index):
         with open(self.local_index, "r", encoding="utf-8") as f:
           self.index = json.load(f)
         logger.debug(f"loaded index {self.bucket}/{self.index_key} entries={len(self.index)}")

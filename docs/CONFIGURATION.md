@@ -69,6 +69,8 @@ the public pair. A missing pair is an error; isaura never sends the local keys t
 | `ISAURA_DEFAULT_BUCKET_NAME`         | `isaura-public`         | Local public bucket.                           |
 | `ISAURA_DEFAULT_PRIVATE_BUCKET_NAME` | `isaura-private`        | Local private bucket.                          |
 | `ISAURA_TEMP_DIR`                    | `~/isaura/isaura-temp`  | Temporary files (created on first use).        |
+| `ISAURA_CACHE_DIR`                   | `~/isaura/isaura-cache` | Local copies of `bloom.pkl` and `index.sqlite` that reads reuse while the stored file is unchanged (owner-only folder; it lists molecules, private ones too). |
+| `ISAURA_CACHE_MAX_GB`                | `2`                     | Size limit of that folder; least recently used copies go first. `0` turns the cache off. |
 
 ### ⚡ Performance
 
@@ -78,6 +80,7 @@ the public pair. A missing pair is an error; isaura never sends the local keys t
 | `ISAURA_CHECKPOINT_EVERY`       | `50000` | Molecules between Bloom filter checkpoints during a write.      |
 | `ISAURA_MAX_ROWS_PER_FILE`      | `10000` | Rows per chunk file for wide models when size calibration fails. |
 | `ISAURA_MINIO_MAX_CONCURRENCY`  |    `10` | Parallel parts per upload or download.                          |
+| `ISAURA_CSV_WRITE_WORKERS`     | up to `4` | Threads that format CSV batches for `isaura read -o`.         |
 
 The `ISAURA_STREAM_*`, `ISAURA_WIDE_*`, `ISAURA_PARQUET_*` and `ISAURA_MINIO_MULTIPART_*` settings
 tune reads and writes further; see `isaura/const.py` for each one and its default.

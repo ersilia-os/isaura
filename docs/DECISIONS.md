@@ -499,6 +499,25 @@ grouped or not), values, blanks and dtypes are identical. Trial runs, ws3 → no
 | `read_full` | 87 → 44 s; 3.62 → 3.03 GB | 1,124 → 175 s; 44.8 → 3.4 GB |
 | `read_full_csv` | 97 → 57 s; 3.49 → 2.96 GB | 1,222 → 248 s; 44.8 → 3.4 GB |
 
+**WS4.1. Reads reuse local copies of unchanged small files.** *Done.* `bloom.pkl` (25 MB) and
+`index.sqlite` (168 MB) are kept in `~/isaura/isaura-cache` (owner only, up to 2 GB, least recently
+used go first; `ISAURA_CACHE_MAX_GB=0` turns it off) and reused while the stored file's ETag is
+unchanged: one HEAD request per file instead of a download. Readers and the checker only; writes
+are untouched (WS3.2 stays parked). `catalog.json` is not cached: a check costs as much as the
+download. The copies list molecules, private ones too, and now stay on the reader's machine.
+Benchmark (`read_1k` vs the new `read_1k_warm`, which reads once untimed first): narrow 586 → 393
+MB downloaded; wide 435 → 242 MB; wide from the remote copy 422 → 242 MB (about $0.038 → $0.022 per
+read at S3 prices). The narrow remote copy saves only the Bloom filter (627 vs 652 MB): its
+production layout has no `index.sqlite` yet. Every benchmark case now starts with an empty cache,
+so cold numbers stay comparable with earlier stages.
+
+**WS4.4. Write CSV straight from Arrow.** *Done; mostly already true.* Since C14, `isaura read -o`
+writes with `pyarrow.csv.write_csv`; each output batch's pandas → Arrow step costs about 7 s of a
+full wide read. Formatting the text was the cost (0.31 s per 10,000 wide rows, one core), so
+batches are now formatted on `ISAURA_CSV_WRITE_WORKERS` threads (up to 4) and written in order,
+byte for byte the same (test `test_ws4_threaded_csv_is_byte_identical`). Extra time of
+`read_full_csv` over `read_full`: narrow 13 → 2.4 s, wide 73 → 23 s.
+
 **WS4.5. Fetch only the needed row groups.** *Needs a decision.* Stored wide chunks hold 4 row
 groups of about 8,100 molecules (1.4 MB each). 1,000 random molecules touch 167 of 188 row groups,
 so range requests would save about 11% of a small read's download. A small read downloads little
