@@ -339,9 +339,9 @@ to 15 attempts).
 **S6. `IsauraChecker` becomes read-only.** *Done.* Keep `seen_many` (K10); remove `register`, its checkpoint
 counter and `close`, which can only create Bloom/data disagreement.
 
-**S7. Compaction.** *Decided: not now.* First count how many small chunks the models have, then
-decide separately: it rewrites stored data, remote included. Add a step (at `push`, or `isaura compact`) that merges small chunks, since K4 adds
-one per write session. Behaviour change: chunk files.
+**S7. Compaction.** *Decided: no command* (23 December 2026). Small chunks (K4 adds one per write
+session) are merged by hand during the AWS data migration; isaura gets no `compact` command or
+compaction step at `push`. Behaviour change: none in the code.
 
 **S8.** *Done.* `base.py` (removed) and `manage.py` became `storage.py` (S3/DuckDB access, 392 lines),
 `index.py` (Bloom filter, location index, catalog.json, 519), `write.py` (writer, chunks, 714), `read.py`

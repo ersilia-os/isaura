@@ -122,7 +122,7 @@ The suite already covers a lot (84 tests, e.g. reorder with duplicates and all-m
 
 1. **Keep data in columns end to end.** pandas chunk → Arrow table → cast to declared types with `pyarrow.compute` (vectorised) → Parquet. Same strict checks as `build_typed_array` ([parquet.py:171](isaura/parquet.py#L171)), done on whole columns. A DataFrame path already exists (`flush_df`, `_write_chunk_df` in [base.py](isaura/base.py)); make the writer use it and delete the row-dict path (`to_dict("records")`, [manage.py:375](isaura/manage.py#L375)).
 2. **Bloom check per chunk in one pass**, not a Python lambda per row.
-3. **Narrow writes stop rewriting the open chunk.** Today each `write()` downloads the open chunk (up to 2M rows), rewrites it and uploads it ([base.py:1117](isaura/base.py#L1117)). Write a new chunk file instead (readers already list all `chunk_*.parquet`), and add `isaura compact` to merge small chunks into large ones as a maintenance task. Keeps "few, large files" without paying for it on every write.
+3. **Narrow writes stop rewriting the open chunk.** Today each `write()` downloads the open chunk (up to 2M rows), rewrites it and uploads it ([base.py:1117](isaura/base.py#L1117)). Write a new chunk file instead (readers already list all `chunk_*.parquet`). *Done* (K4, P8). Small chunks are merged by hand during the AWS data migration, not by an isaura command (decided 23 December 2026; DECISIONS S7).
 4. **Fewer metadata uploads.** Upload Bloom filter, index, `access.json` and `catalog.json` once per write call (plus checkpoints), not more.
 - **Done when:** the benchmark shows clearly lower time and memory for full-set writes, with no other case worse; 20 small writes no longer re-upload the open chunk; golden tests pass.
 

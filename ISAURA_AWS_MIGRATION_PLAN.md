@@ -282,17 +282,18 @@ These ship in isaura **2.5.0**, together with the configuration clean-up of work
 
 1. Announce a write freeze (proposal: 2 working days). Make the MinIO buckets read-only.
 2. Create a temporary IAM role for the migration, allowed to write only to the three data buckets.
-3. On `splunk-server`, run `rclone` (a single binary; not isaura) with the MinIO buckets as source and S3 as target:
+3. Merge small chunk files by hand in models that have many (e.g. eos59rr/v1, 1,241 chunks), updating `index.sqlite` locations and `catalog.json`; isaura has no command for this (DECISIONS S7).
+4. On `splunk-server`, run `rclone` (a single binary; not isaura) with the MinIO buckets as source and S3 as target:
    - `isaura-public` → `ersilia-isaura-public`
    - `isaura-private` → `ersilia-isaura-private`
    - each project bucket `X` → `ersilia-isaura-projects/X/`
    Time depends on the office upload speed: about 22 hours for 1 TB at 100 Mbit/s, about 2.5 hours at 1 Gbit/s. `rclone sync` can be re-run and only copies what is missing.
-4. Check:
+5. Check:
    - `rclone check --size-only` per bucket: same objects, same sizes. (Checksums cannot be compared directly, because multipart uploads change ETags.)
    - Per model and version: entry counts in `catalog.json` match.
    - Per model and version: read 1,000 random molecules from MinIO and from S3 with isaura and compare all values. Add a small script for this, e.g. `scripts/verify_migration.py`.
    - Save a migration log with the result per model and version.
-5. Delete the temporary migration role.
+6. Delete the temporary migration role.
 - **Done when:** every model and version passes all three checks.
 
 ### Step 5 — Switch
