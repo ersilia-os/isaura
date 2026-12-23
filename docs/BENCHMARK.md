@@ -2,6 +2,33 @@
 
 How fast isaura is, how much memory it uses, and how much data it moves. The harness lives in [benchmarks/](../benchmarks/README.md); this page keeps the summary of each measured stage of the [optimisation plan](../ISAURA_OPTIMIZATION_PLAN.md).
 
+## Workstream 3: write path (23 December 2026)
+
+Measured at the end of workstream 3 (tag `ws3-done`; the CSV says `08b6704-dirty` because the workstream 3 commits were not yet committed when it ran). Same machine and setup as before; `pull_remote_full` was not run. Arrows read workstream 2 → workstream 3. Full numbers: [benchmarks/results/2026-12-23_2.4.4_ws3-write.csv](../benchmarks/results/2026-12-23_2.4.4_ws3-write.csv).
+
+| Case | Narrow: time | Narrow: peak RAM | Wide: time | Wide: peak RAM | Downloaded |
+|---|---|---|---|---|---|
+| `write_full` | 82 → 60 s (−27%) | 1.38 → 1.36 GB | 439 → 178 s (−59%) | 4.02 → 4.01 GB | unchanged |
+| `write_20x1k` | 204 → 220 s (see 3) | 0.97 → 0.97 GB | 211 → 227 s (see 3) | 1.43 → 1.43 GB | unchanged |
+| `read_1k` | 1.9 → 2.0 s | 1.31 → 1.29 GB | 35.0 → 35.4 s | 2.47 → 2.45 GB | unchanged |
+| `read_10k` | 2.3 → 2.3 s | 1.31 → 1.30 GB | 41.0 → 41.0 s | 3.17 → 3.16 GB | unchanged |
+| `read_100k` | 7.1 → 7.2 s | 1.47 → 1.46 GB | 104 → 105 s | 6.97 → 6.97 GB | unchanged |
+| `read_full` | 86 → 87 s | 3.52 → 3.54 GB | 1,157 → 1,124 s | 43.6 → 43.8 GB | unchanged |
+| `read_full_csv` | 99 → 97 s | 3.35 → 3.41 GB | 1,192 → 1,222 s | 43.7 → 43.7 GB | unchanged |
+| `read_cloud_1k` | 5.0 → 5.0 s | 0.57 → 0.57 GB | 35.6 → 35.5 s | 2.47 → 2.44 GB | unchanged |
+| `read_cloud_10k` | 5.9 → 5.9 s | 0.72 → 0.68 GB | 41.1 → 41.2 s | 3.21 → 3.25 GB | unchanged |
+| `push` | 29.0 → 32.7 s (see 3) | 0.48 → 0.49 GB | 27.2 → 30.2 s (see 3) | 0.41 → 0.42 GB | unchanged |
+| `pull_full` | 107 → 91 s (−15%) | 1.82 → 1.78 GB | 427 → 161 s (−62%) | 2.91 → 2.78 GB | unchanged |
+
+### What changed
+
+1. **Writing a wide model is now 7.6 times faster than in 2.4.3** (22.6 min → 3.0 min). Values are converted one whole column at a time instead of one value at a time (WS3.1). The narrow write gains less (−27%) because it has 10 times fewer columns to convert.
+2. **Pulls gain the same way**: a pull writes what it downloads, so the wide pull fell from 7.1 to 2.7 minutes and the narrow pull by 15%.
+3. **Small writes and push are not slower because of this workstream.** They came out 7–13% slower, so they were run again the same evening, workstream 2 code and workstream 3 code back to back: 20 small writes took 229 s and 228 s, push 33.0 s and 32.3 s. The machine was slower that evening; the code is not. The access-tag merge, the only workstream 3 change on these paths, takes 4.1 s per write in both versions.
+4. **Reads, downloads and memory are unchanged** (within ±5%, except `read_cloud_10k` memory, 6% lower). This workstream did not touch the read path.
+
+The write-side metadata cache (WS3.2) was built and measured but is not included: it cut the small writes' downloads from 6,045 to 300 MB but did not make them faster, because uploads, not downloads, take most of the time. See [DECISIONS.md](DECISIONS.md), section 7.
+
 ## Workstream 2: review and clean-up (22 December 2026)
 
 Measured at the end of workstream 2 (tag `ws2-done`; the CSV says `6e77aaf-dirty` because the last three workstream 2 commits were not yet committed when it ran). Same machine, libraries and MinIO image as the baseline. `pull_remote_full` was not run: it uses the real remote. Full numbers: [benchmarks/results/2026-12-22_2.4.4_ws2-cleanup.csv](../benchmarks/results/2026-12-22_2.4.4_ws2-cleanup.csv).

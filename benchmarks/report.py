@@ -186,7 +186,7 @@ def figure_speedup(stylia, agg, stages, path):
       plain_ticks(ax, suffix="×", log=True)
       stylia.label(ax, xlabel="", ylabel=f"{kind}: speed-up vs {base}" if c == 0 else "", title=family if r == 0 else "")
       if ax.get_legend_handles_labels()[0]:
-        ax.legend(loc="upper left")
+        ax.legend(loc="best")  # fewest lines covered
   stylia.save_figure(str(path))
 
 

@@ -449,7 +449,8 @@ text in number columns still fail); text, mixed and nullable columns keep the pe
 by writes, copy and pull. Tests `test_ws3_*` check both paths give identical arrays or both fail.
 Benchmark (one run each, same entries and chunks), ws2 → now: narrow full write 82.0 s → 60.0 s;
 narrow full pull 106.5 s → 90.1 s; wide full write 439 s → 179 s; wide full pull 427 s → 158 s.
-Memory unchanged (±5%).
+Memory unchanged (±5%). The full `ws3-write` benchmark agrees within 2%
+([BENCHMARK.md](BENCHMARK.md)); small writes and push were not slowed (ws2 and ws3 run back to back).
 
 **WS3.2. Reuse local copies of metadata files on writes.** *Parked* (23 December 2026). A cache
 keyed by ETag cut small-write downloads by 95% (20 small writes: 6,045 → 300 MB) but not their time

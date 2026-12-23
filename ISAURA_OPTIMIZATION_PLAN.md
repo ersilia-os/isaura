@@ -126,6 +126,8 @@ The suite already covers a lot (84 tests, e.g. reorder with duplicates and all-m
 4. **Fewer metadata uploads.** Upload Bloom filter, index, `access.json` and `catalog.json` once per write call (plus checkpoints), not more.
 - **Done when:** the benchmark shows clearly lower time and memory for full-set writes, with no other case worse; 20 small writes no longer re-upload the open chunk; golden tests pass.
 
+**Status:** done (23 December 2026, tag `ws3-done`); decisions in [`docs/DECISIONS.md`](docs/DECISIONS.md) section 7 (WS3.1–WS3.5), numbers in [`docs/BENCHMARK.md`](docs/BENCHMARK.md). Item 1 done: full writes against 2.4.3, wide 1,359 → 178 s (7.6×) and narrow 152 → 60 s; wide memory 5.65 → 4.01 GB, narrow 1.20 → 1.36 GB (narrow memory is not lower). Item 2 kept as it is (3 s per 1.35 M molecules). Items 3 and 4 already true. Small writes and push are slower than 2.4.3 only because of the K8 and push bug fixes; the write-side cache that would cut their downloads is parked (WS3.2). Why pulls use more memory is open (WS3.3).
+
 ### 4. Read path (L)
 
 1. **Local cache for small files** (Bloom filter, indexes, `catalog.json`, model metadata from GitHub), checked by ETag. Today every read downloads the Bloom filter ([manage.py:468](isaura/manage.py#L468)) and fetches metadata from GitHub (`fetch_schema_from_github`).
