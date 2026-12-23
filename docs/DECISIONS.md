@@ -477,6 +477,40 @@ so a faster one means a new filter file format.
 filter, `index.sqlite`, `access.json` and `catalog.json` once, plus Bloom checkpoints during long
 writes. What remains is their size, not their count (WS3.2).
 
+### Workstream 4 (read path), started 23 December 2026
+
+**WS4.3. Reorder in Arrow, not pandas.** *Done.* A wide read of 1,000 molecules spent about 80%
+of its 35 s converting pieces between pandas and Arrow (2,050 columns, 168 pieces, one conversion
+per column each way), not decoding or downloading. Ordered reads now take Arrow pieces from the
+stream, scatter them in Arrow (one sort per piece, then zero-copy slices) and convert to pandas once
+per output bucket. Found rows stay in memory up to `WIDE_REORDER_BUFFER_MB` (1 GB); beyond that they
+spill to closed files that each hold several neighbouring buckets (up to `WIDE_REORDER_GROUP_MB`,
+256 MB). Two causes of the old full-read cost: an open Parquet writer keeps about 1.9 MB per row
+group for 2,048 columns (44.8 GB for a full wide read), and each file costs 30–50 ms to write and
+to read whatever its size (2,816 files). Buckets keep their size, so output batches and dtypes are
+unchanged: compared with the old code on 300 random cases (in memory, partly and fully spilled,
+grouped or not), values, blanks and dtypes are identical. Trial runs, ws3 → now:
+
+| Case | Narrow | Wide |
+|---|---|---|
+| `read_1k` | 2.0 → 1.8 s (DuckDB path, unchanged) | 35.4 → 12.5 s; 2.5 → 0.77 GB |
+| `read_10k` | 2.3 → 1.9 s (unchanged path) | 41.0 → 14.0 s; 3.2 → 1.2 GB |
+| `read_100k` | 7.2 → 4.3 s | 105 → 28.5 s; 7.1 → 4.2 GB |
+| `read_full` | 87 → 44 s; 3.62 → 3.03 GB | 1,124 → 175 s; 44.8 → 3.4 GB |
+| `read_full_csv` | 97 → 57 s; 3.49 → 2.96 GB | 1,222 → 248 s; 44.8 → 3.4 GB |
+
+**WS4.5. Fetch only the needed row groups.** *Needs a decision.* Stored wide chunks hold 4 row
+groups of about 8,100 molecules (1.4 MB each). 1,000 random molecules touch 167 of 188 row groups,
+so range requests would save about 11% of a small read's download. A small read downloads little
+only if the file layout changes (much smaller row groups, or a different grouping); that is a
+format decision, to weigh with workstream 5 and the AWS migration.
+
+**Found: an ordered large read can fail on a blank text column** (pre-existing). The bucket schema
+comes from the first piece's found rows; if a text column is blank in all of them it is typed
+null, and a later piece with text in that column fails the read. Strict xfail
+`test_ws4_reorder_first_piece_with_blank_text_column`; fix proposed separately (take the schema
+from the stored files).
+
 ---
 
 ## 8. Done

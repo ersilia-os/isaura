@@ -14,7 +14,7 @@ from contextlib import AbstractContextManager, suppress
 from isaura.const import (
   BLOOM_FILENAME, DEFAULT_BUCKET_NAME as PUB, INDEX_FORMAT, INDEX_SQLITE_FILE, INPUT_C, MIN_NNS_RESULT_SIZE,
   STREAM_PARQUET_THRESHOLD, WIDE_READ_BATCH_MEM_FRACTION, WIDE_READ_BATCH_ROWS, WIDE_READ_BATCH_ROWS_MAX,
-  WIDE_READ_BATCH_ROWS_MIN, WIDE_REORDER_BUCKET_ROWS, WIDE_REORDER_BUFFER_MB, WIDE_REORDER_MAX_OPEN_BUCKETS,
+  WIDE_READ_BATCH_ROWS_MIN, WIDE_REORDER_BUCKET_ROWS, WIDE_REORDER_BUFFER_MB, WIDE_REORDER_GROUP_MB, WIDE_REORDER_MAX_OPEN_BUCKETS,
   WIDE_REORDER_MIN_FREE_MB, WIDE_STREAM_DENSE_BATCH_ROWS, WIDE_STREAM_DOWNLOAD_WORKERS,
   WIDE_STREAM_PREFETCH_FILES,
 )
@@ -528,15 +528,18 @@ class IsauraReader:
     except Exception:
       pass
 
-    bucket_paths = {}   # bucket idx -> spill files, in write order
-    held, held_bytes = {}, 0  # WS4.3: bucket idx -> Arrow pieces kept in memory until the budget is hit
+    # WS4.3: spill files hold `per_group` neighbouring buckets (up to WIDE_REORDER_GROUP_MB in pandas);
+    # the gather still aligns one bucket at a time, so output batches and dtypes are unchanged.
+    group_paths = {}   # group idx -> spill files, in write order
+    held, held_bytes = {}, 0  # group idx -> Arrow pieces kept in memory until the budget is hit
+    per_group = 1
 
-    def spill_held(bs):
-      # One closed file per bucket per spill: an open writer keeps ~1.9 MB per row group for 2,048 columns.
-      for b in bs:
-        paths = bucket_paths.setdefault(b, [])
-        paths.append(os.path.join(spill, f"bucket_{b}_{len(paths)}.parquet"))
-        pq.write_table(pa.concat_tables(held.pop(b)), paths[-1])
+    def spill_held(gs):
+      # One closed file per group per spill: an open writer keeps ~1.9 MB per row group for 2,048 columns.
+      for g in gs:
+        paths = group_paths.setdefault(g, [])
+        paths.append(os.path.join(spill, f"group_{g}_{len(paths)}.parquet"))
+        pq.write_table(pa.concat_tables(held.pop(g)), paths[-1])
     locked_schema = None
     scattered = 0
     try:
@@ -562,7 +565,11 @@ class IsauraReader:
           return (chunk if isinstance(chunk, pd.DataFrame) else tbl.to_pandas()).iloc[rows].assign(__order=pos)
 
         if locked_schema is None:
-          locked_schema = pa.Table.from_pandas(as_pandas(), preserve_index=False).schema
+          first = as_pandas()
+          locked_schema = pa.Table.from_pandas(first, preserve_index=False).schema
+          row_bytes = max(1, int(first.memory_usage(deep=True).sum()) // len(first))
+          per_group = max(1, int(WIDE_REORDER_GROUP_MB * 1024 * 1024 // (span * row_bytes)))
+          del first
         try:
           part_tbl = tbl.take(pa.array(rows, pa.int64())).append_column("__order", pa.array(pos, pa.int64()))
           part_tbl = part_tbl.select(locked_schema.names)
@@ -572,34 +579,41 @@ class IsauraReader:
             part_tbl = part_tbl.cast(locked_schema)
         except (pa.ArrowInvalid, pa.ArrowNotImplementedError, pa.ArrowTypeError):  # rare: e.g. all-blank text
           part_tbl = pa.Table.from_pandas(as_pandas(), schema=locked_schema, preserve_index=False)
-        tbl = part_tbl
-        buckets = np.asarray(pos, dtype=np.int64) // span
-        for b in np.unique(buckets):
-          part = tbl.filter(pa.array(buckets == b))
-          held.setdefault(int(b), []).append(part)
-          held_bytes += part.nbytes
+        groups = np.asarray(pos, dtype=np.int64) // span // per_group
+        order = np.argsort(groups, kind="stable")  # stable: arrival order kept, first stored copy still wins
+        if (order != np.arange(len(order))).any():
+          part_tbl, groups = part_tbl.take(pa.array(order)), groups[order]
+        held_bytes += part_tbl.nbytes
+        gs, starts = np.unique(groups, return_index=True)
+        for g, a, z in zip(gs, starts, list(starts[1:]) + [len(groups)]):
+          held.setdefault(int(g), []).append(part_tbl.slice(a, z - a))  # zero-copy slices
+        del part_tbl
         if held_bytes > WIDE_REORDER_BUFFER_MB * 1024 * 1024:
           spill_held(list(held))
           held_bytes = 0
-      spill_held([b for b in held if b in bucket_paths])  # a bucket is all on disk or all in memory
+      spill_held([g for g in held if g in group_paths])  # a group is all on disk or all in memory
 
       logger.debug(
-        f"[reorder] scattered rows={scattered} buckets={len(bucket_paths)} span={span} "
-        f"n={n} rss={rss_mb():.0f}MB"
+        f"[reorder] scattered rows={scattered} groups spilled={len(group_paths)} span={span} "
+        f"buckets per group={per_group} n={n} rss={rss_mb():.0f}MB"
       )
 
       # --- Pass B: gather one bucket at a time, in input order ---
       cols = [c for c in (locked_schema.names if locked_schema is not None else self._stored_columns(header)) if c != "__order"]
+      gtbl, gbuckets = None, None
       for b in range(n_buckets):
+        if b % per_group == 0:  # load the next group once
+          g = b // per_group
+          paths = group_paths.get(g)
+          gtbl = pa.concat_tables([pq.read_table(f) for f in paths] if paths else held.pop(g)) if paths or g in held else None
+          gbuckets = gtbl.column("__order").to_numpy() // span if gtbl is not None else None
         lo = b * span
         hi = min((b + 1) * span, n)
         idxrange = list(range(lo, hi))
         want_slice = wanted_norm[lo:hi]
-        bp = bucket_paths.get(b)
-        if bp is not None or b in held:
-          parts = [pq.read_table(f) for f in bp] if bp is not None else held.pop(b)
-          bdf = pa.concat_tables(parts).to_pandas()
-          del parts
+        mask = gbuckets == b if gbuckets is not None else None
+        if mask is not None and mask.any():
+          bdf = (gtbl if mask.all() else gtbl.filter(pa.array(mask))).to_pandas()
           if "__order" in bdf.columns:
             bdf = bdf.drop_duplicates(subset="__order", keep="first").set_index("__order")
           aligned = bdf.reindex(idxrange)

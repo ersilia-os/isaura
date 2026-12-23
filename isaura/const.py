@@ -222,6 +222,8 @@ WIDE_REORDER_MAX_OPEN_BUCKETS = _int("WIDE_REORDER_MAX_OPEN_BUCKETS", 256)
 WIDE_REORDER_MIN_FREE_MB = _int("WIDE_REORDER_MIN_FREE_MB", 2048)
 # WS4.3: found rows stay in memory up to this many MB before buckets spill to disk (small reads never spill).
 WIDE_REORDER_BUFFER_MB = _int("WIDE_REORDER_BUFFER_MB", 1024)
+# WS4.3: neighbouring buckets share a spill file up to this many MB (in pandas), so fewer files.
+WIDE_REORDER_GROUP_MB = _int("WIDE_REORDER_GROUP_MB", 256)
 
 CHECKPOINT_EVERY = _int("CHECKPOINT_EVERY", 50000)
 
