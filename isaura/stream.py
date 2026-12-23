@@ -67,6 +67,7 @@ def stream_parquet_filtered(
   prefetch_files=None,
   dense_batch_rows=None,
   locations=None,
+  as_arrow=False,
 ):
   """Stream matching rows from Parquet chunk files on MinIO without loading all files into memory.
 
@@ -115,6 +116,18 @@ def stream_parquet_filtered(
   rgs_scanned = 0
   rgs_available = 0
   executor = None
+
+  def _piece(tbl, parquet_col):
+    """One output piece and the stripped molecule names it holds."""
+    if as_arrow:
+      if parquet_col != header:
+        tbl = tbl.rename_columns([header if n == parquet_col else n for n in tbl.column_names])
+      return tbl, {str(v).strip() for v in tbl.column(header).to_pylist()}
+    chunk = tbl.to_pandas(split_blocks=True, self_destruct=True)
+    if parquet_col != header:
+      chunk = chunk.rename(columns={parquet_col: header})
+    return chunk, set(chunk[header].astype(str).str.strip())
+
   try:
     keys = sorted((o["Key"] for o in store.list_keys(bucket, prefix) if is_chunk_key(o["Key"])), key=chunk_order)
 
@@ -215,10 +228,7 @@ def stream_parquet_filtered(
             if filtered.num_rows == 0:
               continue
             for start in range(0, filtered.num_rows, _emit):
-              chunk = filtered.slice(start, _emit).to_pandas(split_blocks=True, self_destruct=True)
-              if parquet_col != header:
-                chunk = chunk.rename(columns={parquet_col: header})
-              matched = set(chunk[header].astype(str).str.strip())
+              chunk, matched = _piece(filtered.slice(start, _emit), parquet_col)
               remaining -= len(matched & wanted_set)
               wanted_set -= matched
               n_chunks_yielded += 1
@@ -263,10 +273,7 @@ def stream_parquet_filtered(
               if filtered.num_rows == 0:
                 continue
               for start in range(0, filtered.num_rows, _emit):
-                chunk = filtered.slice(start, _emit).to_pandas(split_blocks=True, self_destruct=True)
-                if parquet_col != header:
-                  chunk = chunk.rename(columns={parquet_col: header})
-                matched = set(chunk[header].astype(str).str.strip())
+                chunk, matched = _piece(filtered.slice(start, _emit), parquet_col)
                 remaining -= len(matched & wanted_set)
                 wanted_set -= matched
                 n_chunks_yielded += 1

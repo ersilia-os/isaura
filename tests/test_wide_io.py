@@ -1045,6 +1045,7 @@ def test_reorder_external_pairing_guard_raises_on_mismatch(monkeypatch):
     return pa.Table.from_pandas(df, preserve_index=False)
 
   monkeypatch.setattr("isaura.read.pq.read_table", corrupt_read_table)
+  monkeypatch.setattr("isaura.read.WIDE_REORDER_BUFFER_MB", 0)  # WS4.3: spill, so buckets are read back
 
   chunks = [pd.DataFrame([{"input": "a", "x": 1.0}, {"input": "b", "x": 2.0}])]
   with pytest.raises(ValueError, match="FATAL"):
@@ -1829,3 +1830,66 @@ def test_ws3_untyped_column_matches_value_by_value(tmp_path):
     old = pa.array([None if (isinstance(v, float) and v != v) else v for v in s.tolist()], from_pandas=True)
     new = st._build_array(s, "c")
     assert new.type == old.type and new.equals(old), (s.dtype, old, new)
+
+
+# --- WS4.3: ordered reads stay in Arrow until one conversion per output batch ------------------------
+
+
+@pytest.mark.parametrize("dense_ratio", [0.0, 1e-9])  # row-group mode, dense mode
+def test_ws4_stream_arrow_pieces_match_pandas_pieces(tmp_path, monkeypatch, dense_ratio):
+  """as_arrow=True yields the same rows and columns as the DataFrame pieces."""
+  store, base = _build_wide_store_with_index(tmp_path, monkeypatch, n=120)
+  wanted = [f"s{i}" for i in range(0, 120, 3)] + ["not-stored"]
+
+  def collect(as_arrow):
+    parts = list(stream_parquet_filtered(
+      store, "bucket", base + "/data/", wanted, header="input", dense_file_ratio=dense_ratio, as_arrow=as_arrow,
+    ))
+    assert all(isinstance(p, pa.Table) == as_arrow for p in parts)
+    return pd.concat([p.to_pandas() if as_arrow else p for p in parts], ignore_index=True)
+
+  got = collect(True)
+  assert len(got) == 40
+  pd.testing.assert_frame_equal(got, collect(False), check_exact=True)
+
+
+def _ws4_pieces():
+  import numpy as np
+  rng = np.random.default_rng(7)
+  n = 40
+  t = pa.table({
+    "input": [f"s{i}" + (" " if i % 7 == 0 else "") for i in range(n)],
+    "a": pa.array(rng.integers(-100, 100, n), pa.int8()),
+    "b": pa.array([None if i % 5 == 0 else int(i) for i in range(n)], pa.int64()),
+    "c": pa.array([float("nan") if i % 9 == 0 else float(i) / 3 for i in range(n)], pa.float32()),
+    "d": pa.array([None if i % 4 == 0 else f"t{i % 3}" for i in range(n)], pa.string()),
+    "e": pa.array([i % 2 == 0 for i in range(n)], pa.bool_()),
+  })
+  order = list(rng.permutation(n)) + [3, 11]  # store order, plus two stored repeats (first copy wins)
+  pieces = [t.take(pa.array(order[a : a + 9], pa.int64())) for a in range(0, len(order), 9)]
+  wanted = ["s5", "miss", "s3", "s5", "s0", "s39", "s11", "miss"] + [f"s{i}" for i in range(12, 30)]
+  return wanted, pieces
+
+
+@pytest.mark.parametrize("buffer_mb", [256, 0])  # buckets kept in memory, or spilled after every piece
+def test_ws4_reorder_arrow_pieces_match_pandas_pieces(monkeypatch, buffer_mb):
+  """Arrow pieces give the same frames (values, blanks, dtypes) as DataFrame pieces, in memory or spilled."""
+  reader = _make_wide_reader(monkeypatch)
+  monkeypatch.setattr("isaura.read.WIDE_REORDER_BUCKET_ROWS", 5)  # several buckets
+  monkeypatch.setattr("isaura.read.WIDE_REORDER_BUFFER_MB", buffer_mb)
+  wanted, pieces = _ws4_pieces()
+  got = list(reader._reorder_external(wanted, "input", iter(pieces), batch_size=4))
+  monkeypatch.setattr("isaura.read.WIDE_REORDER_BUFFER_MB", 0)
+  ref = list(reader._reorder_external(wanted, "input", iter([p.to_pandas() for p in pieces]), batch_size=4))
+  assert len(got) == len(ref) > 1
+  for x, y in zip(got, ref):
+    pd.testing.assert_frame_equal(x, y, check_exact=True)
+
+
+@pytest.mark.xfail(strict=True, reason="pre-existing: the bucket schema comes from the first piece's found rows; "
+                   "an all-blank text column there is typed null and later text fails the read")
+def test_ws4_reorder_first_piece_with_blank_text_column(monkeypatch):
+  reader = _make_wide_reader(monkeypatch)
+  pieces = [pd.DataFrame({"input": ["a"], "d": [None]}), pd.DataFrame({"input": ["b"], "d": ["text"]})]
+  out = pd.concat(list(reader._reorder_external(["a", "b"], "input", iter(pieces), batch_size=10)))
+  assert list(out["d"]) == [None, "text"]

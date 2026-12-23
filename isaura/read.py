@@ -4,6 +4,7 @@ import csv
 import json
 import os
 import pandas as pd
+import pyarrow as pa
 import pyarrow.parquet as pq
 import shutil
 import sqlite3
@@ -13,7 +14,7 @@ from contextlib import AbstractContextManager, suppress
 from isaura.const import (
   BLOOM_FILENAME, DEFAULT_BUCKET_NAME as PUB, INDEX_FORMAT, INDEX_SQLITE_FILE, INPUT_C, MIN_NNS_RESULT_SIZE,
   STREAM_PARQUET_THRESHOLD, WIDE_READ_BATCH_MEM_FRACTION, WIDE_READ_BATCH_ROWS, WIDE_READ_BATCH_ROWS_MAX,
-  WIDE_READ_BATCH_ROWS_MIN, WIDE_REORDER_BUCKET_ROWS, WIDE_REORDER_MAX_OPEN_BUCKETS,
+  WIDE_READ_BATCH_ROWS_MIN, WIDE_REORDER_BUCKET_ROWS, WIDE_REORDER_BUFFER_MB, WIDE_REORDER_MAX_OPEN_BUCKETS,
   WIDE_REORDER_MIN_FREE_MB, WIDE_STREAM_DENSE_BATCH_ROWS, WIDE_STREAM_DOWNLOAD_WORKERS,
   WIDE_STREAM_PREFETCH_FILES,
 )
@@ -302,13 +303,14 @@ class IsauraReader:
       logger.debug(f"[read] wide streaming n={len(wanted)} ordered={ordered} bucket={self.bucket}")
       raw = _track_found(stream_parquet_filtered(
         self.store, self.bucket, prefix, fetch, header=header, batch_size=wbs, progress=progress,
-        locations=self._wide_locations(fetch), **self._wide_stream_kwargs(),
+        locations=self._wide_locations(fetch), as_arrow=ordered, **self._wide_stream_kwargs(),
       ), header, found)
       return self._reorder_external(wanted, header, raw, wbs) if ordered else raw
     if len(wanted) >= STREAM_PARQUET_THRESHOLD:
       logger.debug(f"[read] streaming n={len(wanted)} bucket={self.bucket}")
       raw = _track_found(stream_parquet_filtered(
         self.store, self.bucket, prefix, fetch, header=header, batch_size=batch_size, progress=progress,
+        as_arrow=ordered,
       ), header, found)
       return self._reorder_external(wanted, header, raw, batch_size) if ordered else raw  # S1: bounded memory
     logger.debug(f"[read] duckdb n={len(wanted)} bucket={self.bucket}")
@@ -499,7 +501,6 @@ class IsauraReader:
     raises if any row would land against the wrong input (a fatal data error).
     """
     import numpy as np
-    import pyarrow as pa
 
     n = len(wanted)
     if n == 0:
@@ -527,47 +528,60 @@ class IsauraReader:
     except Exception:
       pass
 
-    writers = {}        # bucket idx -> pq.ParquetWriter
-    bucket_paths = {}   # bucket idx -> path
+    bucket_paths = {}   # bucket idx -> spill files, in write order
+    held, held_bytes = {}, 0  # WS4.3: bucket idx -> Arrow pieces kept in memory until the budget is hit
+
+    def spill_held(bs):
+      # One closed file per bucket per spill: an open writer keeps ~1.9 MB per row group for 2,048 columns.
+      for b in bs:
+        paths = bucket_paths.setdefault(b, [])
+        paths.append(os.path.join(spill, f"bucket_{b}_{len(paths)}.parquet"))
+        pq.write_table(pa.concat_tables(held.pop(b)), paths[-1])
     locked_schema = None
     scattered = 0
     try:
       # --- Pass A: scatter found rows to per-position-range bucket files ---
-      try:
-        for chunk in source_iter:
-          if chunk is None or len(chunk) == 0:
-            continue
-          keys = chunk[header].astype(str).str.strip()
-          # Fan each row out to every position its input occupies (duplicates).
-          pos_lists = keys.map(positions.get)
-          sub = chunk.assign(__pos=pos_lists.values)
-          sub = sub[sub["__pos"].notna()]
-          if sub.empty:
-            continue
-          sub = sub.explode("__pos")
-          sub["__order"] = sub["__pos"].astype(np.int64)
-          sub = sub.drop(columns="__pos")
-          scattered += len(sub)
-          if locked_schema is None:
-            tbl = pa.Table.from_pandas(sub, preserve_index=False)
-            locked_schema = tbl.schema
+      # WS4.3: in Arrow; pieces may be DataFrames or Arrow tables. The bucket schema is the
+      # first piece's pandas round trip, as before, so bucket files and output types are unchanged.
+      for chunk in source_iter:
+        if chunk is None or len(chunk) == 0:
+          continue
+        tbl = chunk if isinstance(chunk, pa.Table) else pa.Table.from_pandas(chunk, preserve_index=False)
+        # Fan each row out to every position its input occupies (duplicates).
+        rows, pos = [], []
+        for r, k in enumerate(tbl.column(header).to_pylist()):
+          p = positions.get(str(k).strip())
+          if p:
+            rows.extend([r] * len(p))
+            pos.extend(p)
+        if not rows:
+          continue
+        scattered += len(rows)
+
+        def as_pandas():  # the pre-WS4 path: whole-piece pandas dtypes, then the kept rows
+          return (chunk if isinstance(chunk, pd.DataFrame) else tbl.to_pandas()).iloc[rows].assign(__order=pos)
+
+        if locked_schema is None:
+          locked_schema = pa.Table.from_pandas(as_pandas(), preserve_index=False).schema
+        try:
+          part_tbl = tbl.take(pa.array(rows, pa.int64())).append_column("__order", pa.array(pos, pa.int64()))
+          part_tbl = part_tbl.select(locked_schema.names)
+          if part_tbl.schema.equals(locked_schema):  # usual case: skip a no-op cast per column
+            part_tbl = part_tbl.replace_schema_metadata(locked_schema.metadata)
           else:
-            tbl = pa.Table.from_pandas(sub, schema=locked_schema, preserve_index=False)
-          buckets = sub["__order"].to_numpy() // span
-          for b in np.unique(buckets):
-            b = int(b)
-            part = tbl.filter(pa.array(buckets == b))
-            w = writers.get(b)
-            if w is None:
-              bp = os.path.join(spill, f"bucket_{b}.parquet")
-              bucket_paths[b] = bp
-              w = pq.ParquetWriter(bp, locked_schema)
-              writers[b] = w
-            w.write_table(part)
-      finally:
-        for w in writers.values():
-          with suppress(Exception):
-            w.close()
+            part_tbl = part_tbl.cast(locked_schema)
+        except (pa.ArrowInvalid, pa.ArrowNotImplementedError, pa.ArrowTypeError):  # rare: e.g. all-blank text
+          part_tbl = pa.Table.from_pandas(as_pandas(), schema=locked_schema, preserve_index=False)
+        tbl = part_tbl
+        buckets = np.asarray(pos, dtype=np.int64) // span
+        for b in np.unique(buckets):
+          part = tbl.filter(pa.array(buckets == b))
+          held.setdefault(int(b), []).append(part)
+          held_bytes += part.nbytes
+        if held_bytes > WIDE_REORDER_BUFFER_MB * 1024 * 1024:
+          spill_held(list(held))
+          held_bytes = 0
+      spill_held([b for b in held if b in bucket_paths])  # a bucket is all on disk or all in memory
 
       logger.debug(
         f"[reorder] scattered rows={scattered} buckets={len(bucket_paths)} span={span} "
@@ -582,8 +596,10 @@ class IsauraReader:
         idxrange = list(range(lo, hi))
         want_slice = wanted_norm[lo:hi]
         bp = bucket_paths.get(b)
-        if bp is not None:
-          bdf = pq.read_table(bp).to_pandas()
+        if bp is not None or b in held:
+          parts = [pq.read_table(f) for f in bp] if bp is not None else held.pop(b)
+          bdf = pa.concat_tables(parts).to_pandas()
+          del parts
           if "__order" in bdf.columns:
             bdf = bdf.drop_duplicates(subset="__order", keep="first").set_index("__order")
           aligned = bdf.reindex(idxrange)
@@ -716,7 +732,10 @@ def _track_found(source, header, found):
   try:
     for chunk in source:
       if chunk is not None and len(chunk):
-        found.update(chunk[header].astype(str).str.strip())
+        if isinstance(chunk, pa.Table):
+          found.update(str(v).strip() for v in chunk.column(header).to_pylist())
+        else:
+          found.update(chunk[header].astype(str).str.strip())
       yield chunk
   finally:
     close = getattr(source, "close", None)
