@@ -28,7 +28,7 @@ from isaura.progress import ReadProgress, StreamingCsvSink
 from isaura.query import query_batched
 from isaura.stream import stream_parquet_filtered
 from isaura.utils import (
-  avail_mem, bind_temp_dirs, get_base, get_coll, get_idx_key, get_pref, hive_prefix, list_chunks, make_temp,
+  avail_mem, bind_temp_dirs, get_base, get_coll, get_idx_key, get_pref, hive_prefix, make_temp,
   release_temp_dirs, rss_mb,
 )
 from isaura.storage import DuckDBMinio, MinioStore
@@ -271,25 +271,12 @@ class IsauraReader:
     return (t0, wanted, header, unstored)
 
   def _detect_parquet_col(self, header):
-    """Return the molecule column name actually used in stored Parquet files.
+    """Return the molecule column name actually used in stored Parquet files, else header.
 
-    Downloads the first chunk file and inspects its schema. Falls back to
-    header if no known INPUT_C column is found.
+    WS4.2: reads one chunk's footer (range requests), not the whole chunk.
     """
-    try:
-      keys = [k for k, _ in list_chunks(self.store, self.bucket, self.base)]
-      if not keys:
-        return header
-      local = os.path.join(self.tmpdir, f"schema_probe_{uuid.uuid4().hex}.parquet")
-      try:
-        self.store.download_file(self.bucket, keys[0], local)
-        schema_names = set(pq.ParquetFile(local).schema_arrow.names)
-        return next((c for c in [header] + INPUT_C if c in schema_names), header)
-      finally:
-        with suppress(Exception):
-          os.remove(local)
-    except Exception:
-      return header
+    names = set(self._stored_names())
+    return next((c for c in [header] + INPUT_C if c in names), header)
 
   def _open_source(self, wanted, fetch, header, batch_size, ordered, progress, found):
     """Rows for `wanted`, looking up only `fetch` (C3); every found molecule is added to `found`.
@@ -327,10 +314,16 @@ class IsauraReader:
     raw = _track_found(raw, header, found)
     return self._reorder_batched(wanted, header, raw, batch_size) if ordered else raw
 
+  def _stored_names(self):
+    """Column names of one stored chunk, read once per reader from its footer; [] if none."""
+    if not hasattr(self, "_cached_names"):
+      self._cached_names = stored_columns(self.store, self.bucket, self.base) or []
+    return self._cached_names
+
   def _stored_columns(self, header):
     """Column names of the stored chunks (one footer read), molecule column named `header`."""
     if not hasattr(self, "_cached_columns"):
-      names = stored_columns(self.store, self.bucket, self.base) or []
+      names = self._stored_names()
       mol = next((c for c in [header] + INPUT_C if c in names), None)
       self._cached_columns = [header if c == mol else c for c in names] if mol else [header]
     return self._cached_columns

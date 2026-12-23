@@ -511,6 +511,13 @@ read at S3 prices). The narrow remote copy saves only the Bloom filter (627 vs 6
 production layout has no `index.sqlite` yet. Every benchmark case now starts with an empty cache,
 so cold numbers stay comparable with earlier stages.
 
+**WS4.2. The molecule-column probe reads a footer.** *Done.* Reads through DuckDB (models under 100
+columns, fewer than 200,000 inputs) downloaded the first chunk file whole to learn whether its
+molecule column is `input` or `smiles`. They now read that chunk's footer with range requests,
+once per reader, shared with the column list used to pad blank rows. Test
+`test_ws4_narrow_read_reads_footer_not_chunk` (fails on the old code). The benchmark does not show
+it: both benchmark models have 100 columns or more, so they take the streaming path.
+
 **WS4.4. Write CSV straight from Arrow.** *Done; mostly already true.* Since C14, `isaura read -o`
 writes with `pyarrow.csv.write_csv`; each output batch's pandas → Arrow step costs about 7 s of a
 full wide read. Formatting the text was the cost (0.31 s per 10,000 wide rows, one core), so

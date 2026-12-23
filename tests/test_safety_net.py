@@ -1880,3 +1880,13 @@ def test_ws4_cache_keeps_one_version_per_file_and_evicts_oldest(tmp_path, monkey
   cache._keep(str(src), S(), "b", "m/b", "e1")
   cache._keep(str(src), S(), "b", "m/c", "e1")  # 3 MB > 2.5 MB: the oldest goes
   assert sorted(n.split(".")[0] for n in os.listdir(d)) == ["b", "c"]
+
+
+def test_ws4_narrow_read_reads_footer_not_chunk(project, monkeypatch):
+  """WS4.2: finding the molecule column reads a chunk footer; no chunk file is downloaded."""
+  b, v = project["bucket"], project["version"]
+  write(NARROW, v, b, narrow_rows(range(0, 20)))
+  keys = _record_downloads(monkeypatch)
+  out = read(NARROW, v, b, [mol(4), mol(1), "not-stored"])
+  assert not [k for k in keys if "chunk_" in k], keys
+  assert list(out["key"].iloc[:2]) == ["key0004", "key0001"] and out["key"].isna().iloc[2]
