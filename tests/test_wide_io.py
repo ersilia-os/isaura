@@ -1766,3 +1766,51 @@ def test_s2_access_file_written_in_pieces_matches_one_dump(tmp_path):
   merge_access_records(store, "b", "m/v1/tranches", str(work), new)
   expected = [r for r in old if r["input"] != "s7"] + new
   assert open(store._path("b", key)).read() == json.dumps(expected)
+
+
+def _old_or_error(fn):
+  try:
+    return fn()
+  except ValueError as e:
+    return ("ValueError", type(e.__cause__).__name__)
+
+
+@pytest.mark.parametrize("target", [
+  pa.int8(), pa.int16(), pa.int32(), pa.int64(), pa.uint8(), pa.float32(), pa.float64(), pa.bool_(), pa.string(),
+])
+def test_ws3_column_cast_matches_value_by_value(target):
+  """Whole-column casting gives the same array, or the same error, as the per-value path."""
+  import numpy as np
+  from isaura.parquet import build_typed_array, build_typed_column
+  cols = {
+    "int64": pd.Series([0, 1, -3, 127], dtype="int64"),
+    "int64_big": pd.Series([0, 3_000_000_000, -40_000, 2], dtype="int64"),
+    "int8": pd.Series([0, 1, -3, 127], dtype="int8"),
+    "uint16": pd.Series([0, 1, 300, 65535], dtype="uint16"),
+    "float64": pd.Series([0.5, np.nan, -1.25, 1e30], dtype="float64"),
+    "float64_whole": pd.Series([1.0, np.nan, -3.0, 0.0], dtype="float64"),
+    "float64_inf": pd.Series([np.inf, -np.inf, -0.0, 2.0], dtype="float64"),
+    "float32": pd.Series([0.1, np.nan, 3.0, -2.5], dtype="float32"),
+    "bool": pd.Series([True, False, True, False]),
+    "object_text": pd.Series(["1", "", None, "535.0"], dtype="object"),
+  }
+  for name, s in cols.items():
+    s = s.set_axis([10, 11, 12, 13])  # a non-default index must not matter
+    old = _old_or_error(lambda: build_typed_array(s.tolist(), target))
+    new = _old_or_error(lambda: build_typed_column(s, target))
+    if isinstance(old, tuple) or isinstance(new, tuple):
+      assert isinstance(old, tuple) and isinstance(new, tuple), (name, target, old, new)
+    else:
+      assert new.type == old.type and new.equals(old), (name, target, old, new)
+
+
+def test_ws3_untyped_column_matches_value_by_value(tmp_path):
+  """With no declared type, int64/float64/bool columns infer the same Arrow type as before."""
+  import numpy as np
+  st = ChunkState(LocalStore(str(tmp_path)), "b", "m/v1", str(tmp_path), 10)
+  st.column_types = {}
+  for s in [pd.Series([1, 2], dtype="int64"), pd.Series([0.5, np.nan]), pd.Series([True, False]),
+            pd.Series([1, 2], dtype="int8"), pd.Series([0.5, 1.0], dtype="float32")]:
+    old = pa.array([None if (isinstance(v, float) and v != v) else v for v in s.tolist()], from_pandas=True)
+    new = st._build_array(s, "c")
+    assert new.type == old.type and new.equals(old), (s.dtype, old, new)

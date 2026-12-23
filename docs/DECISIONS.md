@@ -441,6 +441,24 @@ the dummy coordinates and tranche names (S11).
 - **Narrow row groups of 500,000 rows** limit DuckDB to about 3 threads per chunk: benchmark against
   DuckDB's default (122,880).
 
+### Workstream 3 (write path), agreed 23 December 2026
+
+**WS3.1. Convert whole columns, not values.** *Done.* `build_typed_column` casts numpy number and
+bool columns in one Arrow call, with the same safe cast (overflow, fractions in integer columns and
+text in number columns still fail); text, mixed and nullable columns keep the per-value path. Used
+by writes, copy and pull. Tests `test_ws3_*` check both paths give identical arrays or both fail.
+Benchmark (one run each, same entries and chunks), ws2 → now: narrow full write 82.0 s → 60.0 s;
+narrow full pull 106.5 s → 90.1 s; wide full write 439 s → 179 s; wide full pull 427 s → 158 s.
+Memory unchanged (±5%).
+
+**WS3.4. Bloom check per row stays.** *Decided: no change.* Checking 1.35 M molecules one by one
+takes 3 s (about 4% of a narrow full write, under 1% of a wide one); pybloom_live has no batch check,
+so a faster one means a new filter file format.
+
+**WS3.5. One metadata upload per write call.** *Already true:* each write call uploads the Bloom
+filter, `index.sqlite`, `access.json` and `catalog.json` once, plus Bloom checkpoints during long
+writes. What remains is their size, not their count (WS3.2).
+
 ---
 
 ## 8. Done

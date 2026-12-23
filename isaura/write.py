@@ -18,7 +18,7 @@ from isaura.const import (
 from isaura.logging import console, logger
 from isaura.metadata import fetch_schema_from_github
 from isaura.parquet import (
-  build_typed_array, chunk_row_limit, chunk_write_batch_rows, is_wide, parquet_writer_kwargs,
+  build_typed_column, chunk_row_limit, chunk_write_batch_rows, is_wide, parquet_writer_kwargs,
   resolve_copy_types, resolve_write_types,
 )
 from isaura.utils import (
@@ -121,8 +121,8 @@ class ChunkState:
       return json.dumps(list(value), ensure_ascii=False)
     return str(value)
 
-  def _build_array(self, values, col=None):
-    """Build a PyArrow array from a list of Python values.
+  def _build_array(self, series, col=None):
+    """Build a PyArrow array from a pandas Series.
 
     When the column has a declared type (from run_columns.csv via the writer),
     build that exact type and hard-fail on bad data. Otherwise fall back to native
@@ -130,8 +130,10 @@ class ChunkState:
     """
     target = self.column_types.get(col) if col is not None else None
     if target is not None:
-      return build_typed_array(values, target)
-    normalized = [self._normalize_scalar(v) for v in values]
+      return build_typed_column(series, target)
+    if series.dtype.name in ("int64", "float64", "bool"):  # same type as inferring from the values
+      return pa.Array.from_pandas(series)
+    normalized = [self._normalize_scalar(v) for v in series.tolist()]
     try:
       return pa.array(normalized, from_pandas=True)
     except Exception:
@@ -140,7 +142,7 @@ class ChunkState:
   def _frame_to_table(self, df, schema_cols):
     """Convert a DataFrame slice to a PyArrow Table with schema_cols columns."""
     df = self._ensure_cols(df, schema_cols)
-    arrays = [self._build_array(df[col].tolist(), col) for col in schema_cols]
+    arrays = [self._build_array(df[col], col) for col in schema_cols]
     return pa.Table.from_arrays(arrays, names=schema_cols)
 
   def _ensure_cols(self, df, schema_cols):

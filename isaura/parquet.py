@@ -188,6 +188,18 @@ def build_typed_array(values, target_type):
     raise ValueError(f"failed to cast column to {target_type}: {e}") from e
 
 
+def build_typed_column(series, target_type):
+  """build_typed_array for a pandas Series: numpy number/bool columns are cast as a whole column
+  (same safe cast, NaN -> null); anything else (text, mixed, nullable dtypes) goes value by value."""
+  fast = series.dtype.kind in "biu" or series.dtype.name in ("float32", "float64")
+  if fast and target_type is not None and not pa.types.is_string(target_type):
+    try:
+      return pa.Array.from_pandas(series).cast(target_type)
+    except (pa.ArrowInvalid, pa.ArrowNotImplementedError, pa.ArrowTypeError) as e:
+      raise ValueError(f"failed to cast column to {target_type}: {e}") from e
+  return build_typed_array(series.tolist(), target_type)
+
+
 def env_flag(name):
   """True when env var `name` is set to 1/true/yes (read at call time)."""
   return os.getenv(name, "").strip().lower() in ("1", "true", "yes")
