@@ -2,6 +2,37 @@
 
 How fast isaura is, how much memory it uses, and how much data it moves. The harness lives in [benchmarks/](../benchmarks/README.md); this page keeps the summary of each measured stage of the [optimisation plan](../ISAURA_OPTIMIZATION_PLAN.md).
 
+## Workstream 5: metadata (24 December 2026)
+
+Measured at the end of workstream 5 (tag `ws5-done`, code of commit `1879593`). Same machine and setup as before; `pull_remote_full` was not run. Arrows read workstream 4 → workstream 5. Full numbers: [benchmarks/results/2026-12-24_2.4.4_ws5-metadata.csv](../benchmarks/results/2026-12-24_2.4.4_ws5-metadata.csv).
+
+| Case | Narrow: time | Narrow: downloaded | Narrow: uploaded | Wide: time | Wide: downloaded | Wide: uploaded |
+|---|---|---|---|---|---|---|
+| `write_full` | 61 → 56 s | 0 MB | 718 → 528 MB | 181 → 174 s | 0 MB | 727 → 537 MB |
+| `write_20x1k` | 225 → 74 s (−67%) | 6,045 → 2,214 MB | 6,057 → 2,222 MB | 224 → 79 s (−65%) | 6,047 → 2,216 MB | 6,064 → 2,229 MB |
+| `read_1k` | 1.8 → 1.6 s | 586 → 504 MB | – | 12.4 → 12.3 s | 435 → 353 MB | – |
+| `read_10k` | 2.0 → 1.8 s | 586 → 504 MB | – | 14.1 → 14.0 s | 435 → 353 MB | – |
+| `read_100k` | 4.4 → 4.0 s | 586 → 504 MB | – | 28.8 → 28.4 s | 435 → 353 MB | – |
+| `read_full` | 45 → 43 s | 586 → 504 MB | – | 175 → 174 s | 435 → 353 MB | – |
+| `read_full_csv` | 48 → 45 s | 586 → 504 MB | – | 204 → 199 s | 435 → 353 MB | – |
+| `read_1k_warm` | 1.6 → 1.5 s | 393 MB | – | 12.3 → 12.3 s | 242 MB | – |
+| `read_cloud_1k` | 3.5 → 3.3 s | 652 MB | – | 12.5 → 12.8 s | 422 MB | – |
+| `read_cloud_1k_warm` | 3.4 → 3.3 s | 627 MB | – | 12.3 → 12.2 s | 242 MB | – |
+| `read_cloud_10k` | 3.8 → 3.8 s | 652 MB | – | 14.1 → 13.9 s | 422 MB | – |
+| `push` | 32.5 → 27.7 s (−15%) | 847 → 486 MB | 704 → 511 MB | 29.2 → 23.0 s (−21%) | 702 → 341 MB | 559 → 366 MB |
+| `pull_full` | 93 → 89 s | 652 MB | 1,009 → 819 MB | 164 → 159 s | 423 MB | 752 → 562 MB |
+
+Peak memory is unchanged (within ±5%) except in small writes (narrow 0.97 → 0.48 GB, wide 1.43 → 0.90 GB) and push (narrow 0.49 → 0.45 GB, wide 0.41 → 0.35 GB).
+
+### What changed
+
+1. **Small writes are three times faster** and now faster than in 2.4.3 (132 and 144 s), which skipped part of the work. Each write of 1,000 molecules takes about 4 s instead of 11 s and moves about 111 MB each way instead of 303 MB: the model-level `access.json` (129 MB) is gone (WS5.2) and `index.sqlite` is half the size (WS5.3).
+2. **Push is 15–21% faster.** It is still about three times slower than in 2.4.3, which sent an incomplete molecule list (the bug fixed in 2.4.4).
+3. **The first read of a model written by this version downloads 82 MB less**, because the index is smaller. The remote copies keep the old layout until something writes to them, so reading them downloads the same as before.
+4. **No case is slower** by more than 2%. Differences under about 10% are within this machine's variation between sessions and are not a claim.
+
+The narrow model here has 200 columns, so it already used `index.sqlite`. Models under 100 columns (WS5.1) are measured in [DECISIONS.md](DECISIONS.md), section 7. A small read still downloads all the data of the model (WS4.5).
+
 ## Workstream 4: read path (23 December 2026)
 
 Measured at the end of workstream 4 (tag `ws4-done`, commit `6d187cd`). Same machine and setup as before; `pull_remote_full` was not run. Arrows read workstream 3 → workstream 4. Narrow `write_20x1k` failed once because GitHub did not answer (each of its 20 writers fetches `run_columns.csv`); it and the narrow cases after it were run again the same evening, and those rows replace the failed run. Full numbers: [benchmarks/results/2026-12-23_2.4.4_ws4-read.csv](../benchmarks/results/2026-12-23_2.4.4_ws4-read.csv).
