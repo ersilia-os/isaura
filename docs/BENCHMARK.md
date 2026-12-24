@@ -2,6 +2,42 @@
 
 How fast isaura is, how much memory it uses, and how much data it moves. The harness lives in [benchmarks/](../benchmarks/README.md); this page keeps the summary of each measured stage of the [optimisation plan](../ISAURA_OPTIMIZATION_PLAN.md).
 
+## Workstream 4: read path (23 December 2026)
+
+Measured at the end of workstream 4 (tag `ws4-done`, commit `6d187cd`). Same machine and setup as before; `pull_remote_full` was not run. Arrows read workstream 3 → workstream 4. Narrow `write_20x1k` failed once because GitHub did not answer (each of its 20 writers fetches `run_columns.csv`); it and the narrow cases after it were run again the same evening, and those rows replace the failed run. Full numbers: [benchmarks/results/2026-12-23_2.4.4_ws4-read.csv](../benchmarks/results/2026-12-23_2.4.4_ws4-read.csv).
+
+| Case | Narrow: time | Narrow: peak RAM | Wide: time | Wide: peak RAM |
+|---|---|---|---|---|
+| `write_full` | 60 → 61 s | 1.36 → 1.36 GB | 178 → 181 s | 4.01 → 4.01 GB |
+| `write_20x1k` | 220 → 225 s | 0.97 → 0.97 GB | 227 → 224 s | 1.43 → 1.43 GB |
+| `read_1k` | 2.0 → 1.8 s | 1.29 → 1.31 GB | 35.4 → 12.4 s (−65%) | 2.45 → 0.75 GB |
+| `read_10k` | 2.3 → 2.0 s | 1.30 → 1.33 GB | 41.0 → 14.1 s (−66%) | 3.16 → 1.23 GB |
+| `read_100k` | 7.2 → 4.4 s (−39%) | 1.46 → 1.48 GB | 105 → 29 s (−73%) | 6.97 → 4.15 GB |
+| `read_full` | 87 → 45 s (−49%) | 3.54 → 2.84 GB | 1,124 → 175 s (−84%) | 43.8 → 3.2 GB |
+| `read_full_csv` | 97 → 48 s (−50%) | 3.41 → 3.00 GB | 1,222 → 204 s (−83%) | 43.7 → 3.3 GB |
+| `read_cloud_1k` | 5.0 → 3.5 s | 0.57 → 0.44 GB | 35.5 → 12.5 s (−65%) | 2.44 → 0.75 GB |
+| `read_cloud_10k` | 5.9 → 3.8 s | 0.68 → 0.54 GB | 41.2 → 14.1 s (−66%) | 3.25 → 1.24 GB |
+| `push` | 32.7 → 32.5 s | 0.49 → 0.49 GB | 30.2 → 29.2 s | 0.42 → 0.41 GB |
+| `pull_full` | 91 → 93 s | 1.78 → 1.79 GB | 161 → 164 s | 2.78 → 2.88 GB |
+
+Downloads are unchanged in every case above. Two new cases read once untimed first, so the read cache holds the model's small files:
+
+| Case | Narrow: downloaded (cold → warm) | Wide: downloaded (cold → warm) |
+|---|---|---|
+| `read_1k_warm` | 586 → 393 MB | 435 → 242 MB |
+| `read_cloud_1k_warm` | 652 → 627 MB | 422 → 242 MB |
+
+### What changed
+
+1. **Wide reads are 3–7 times faster and use far less memory** (WS4.3). Rows used to go from Arrow to pandas and back for every piece of every chunk, one column at a time (2,050 columns); now they stay in Arrow until one conversion per output batch. A full wide read fell from 19 minutes and 43.8 GB to 3 minutes and 3.2 GB, so it now runs on a 16 GB laptop. The memory came from open spill files: each kept about 1.9 MB of bookkeeping per write for 2,048 columns.
+2. **Large narrow reads are about twice as fast, small ones 10–15%**, for the same reason: the benchmark's narrow model has 200 columns, and isaura treats models with 100 columns or more as wide, so its reads take the same path. Models under 100 columns read through DuckDB, which this benchmark does not cover (WS4.2 changed that path; it has a test, no benchmark number).
+3. **Reads from the remote copy gain the same way** (wide 35.5 → 12.5 s): the time was in isaura, not in the download.
+4. **A repeat read of the same model downloads 193 MB less** (WS4.1): the Bloom filter and `index.sqlite` are reused while unchanged. That is 33% of a narrow and 44% of a wide 1k read. The narrow remote copy saves only the Bloom filter (25 MB): its production layout has no `index.sqlite` yet.
+5. **Writing the result to CSV now costs little beyond the read** (WS4.4): narrow 3.6 s more, wide 29 s, against 10 s and 98 s before.
+6. **Writes, push and pull are unchanged** (within ±4%): this workstream did not touch them. Pulls do not reorder, so they keep their pandas path.
+
+A small read still downloads the whole model (WS4.5): stored row groups hold about 8,100 molecules, and 1,000 random molecules touch 167 of 188 of them. Changing that needs a new file layout, a team decision (see [DECISIONS.md](DECISIONS.md), section 7).
+
 ## Workstream 3: write path (23 December 2026)
 
 Measured at the end of workstream 3 (tag `ws3-done`; the CSV says `08b6704-dirty` because the workstream 3 commits were not yet committed when it ran). Same machine and setup as before; `pull_remote_full` was not run. Arrows read workstream 2 → workstream 3. Full numbers: [benchmarks/results/2026-12-23_2.4.4_ws3-write.csv](../benchmarks/results/2026-12-23_2.4.4_ws3-write.csv).

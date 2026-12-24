@@ -138,6 +138,8 @@ The suite already covers a lot (84 tests, e.g. reorder with duplicates and all-m
 6. **Narrow reads use the index** to pick files and row groups, instead of scanning the input column of every file (depends on workstream 5, item 1).
 - **Done when:** a 1k or 10k read downloads only a small part of the model, not all of it; full ordered reads are faster, with no other case worse; golden tests pass.
 
+**Status:** done except items 5 and 6 (23 December 2026, tag `ws4-done`); decisions in [`docs/DECISIONS.md`](docs/DECISIONS.md) section 7 (WS4.1–WS4.5), numbers in [`docs/BENCHMARK.md`](docs/BENCHMARK.md). Items 1–4 done: wide 1k reads 35 → 12 s, full wide reads 19 min and 43.8 GB → 3 min and 3.2 GB, large narrow reads about twice as fast, repeat reads download 193 MB less, golden tests pass, writes, push and pull unchanged. Not met: a small read still downloads the whole model. Item 5 measured at about 11% saving with today's layout (1,000 random molecules touch 167 of 188 row groups); a layout that makes small reads small is a file-format change for the team (with workstream 5 and the AWS migration). Item 6 waits for workstream 5.
+
 ### 5. Metadata changes — needs a team decision (M)
 
 Small format changes. Readers support old and new for at least one minor version; an `isaura reindex` command upgrades existing models.

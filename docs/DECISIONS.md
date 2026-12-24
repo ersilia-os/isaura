@@ -489,12 +489,12 @@ spill to closed files that each hold several neighbouring buckets (up to `WIDE_R
 group for 2,048 columns (44.8 GB for a full wide read), and each file costs 30–50 ms to write and
 to read whatever its size (2,816 files). Buckets keep their size, so output batches and dtypes are
 unchanged: compared with the old code on 300 random cases (in memory, partly and fully spilled,
-grouped or not), values, blanks and dtypes are identical. Trial runs, ws3 → now:
+grouped or not), values, blanks and dtypes are identical. Trial runs, ws3 → now (the narrow benchmark model has 200 columns, so it also reads through this path):
 
 | Case | Narrow | Wide |
 |---|---|---|
-| `read_1k` | 2.0 → 1.8 s (DuckDB path, unchanged) | 35.4 → 12.5 s; 2.5 → 0.77 GB |
-| `read_10k` | 2.3 → 1.9 s (unchanged path) | 41.0 → 14.0 s; 3.2 → 1.2 GB |
+| `read_1k` | 2.0 → 1.8 s | 35.4 → 12.5 s; 2.5 → 0.77 GB |
+| `read_10k` | 2.3 → 1.9 s | 41.0 → 14.0 s; 3.2 → 1.2 GB |
 | `read_100k` | 7.2 → 4.3 s | 105 → 28.5 s; 7.1 → 4.2 GB |
 | `read_full` | 87 → 44 s; 3.62 → 3.03 GB | 1,124 → 175 s; 44.8 → 3.4 GB |
 | `read_full_csv` | 97 → 57 s; 3.49 → 2.96 GB | 1,222 → 248 s; 44.8 → 3.4 GB |
