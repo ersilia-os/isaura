@@ -10,7 +10,7 @@ import uuid
 from concurrent.futures import as_completed, ThreadPoolExecutor
 from isaura.const import (
   ACCESS_FILE, BLOOM_FILENAME, CATALOG_FILE, DEFAULT_BUCKET_NAME as PUB,
-  DEFAULT_PRIVATE_BUCKET_NAME as PRI, INDEX_FILE,
+  DEFAULT_PRIVATE_BUCKET_NAME as PRI, INDEX_FILE, INDEX_SQLITE_FILE,
   INPUT_C as _INPUT_C, PUSH_WORKERS,
 )
 from isaura.errors import IsauraError
@@ -22,9 +22,9 @@ from isaura.utils import (
   bind_temp_dirs, get_acc_key, get_base, get_coll, get_pref, list_chunks, make_temp, release_temp_dirs,
   rss_mb,
 )
-from isaura.storage import bucket_access, cloud_credentials, DuckDBMinio, MinioStore
+from isaura.storage import bucket_access, cloud_credentials, download_if_exists, DuckDBMinio, MinioStore
 from isaura.index import (
-  BloomIndex, build_location_index, read_catalog, read_complete_keys, resolve_output_dimension,
+  BloomIndex, build_location_index, complete_index, read_catalog, resolve_output_dimension,
   stored_schema, upload_catalog_json,
 )
 from isaura.write import _SinkWriter
@@ -84,30 +84,32 @@ class _BaseTransfer:
     """Return the max rows per chunk file, adjusted for output width."""
     return chunk_row_limit(self._get_output_dimension())
 
-  def _download_if_exists(self, key, local):
-    """Download key to local path. Raises IsauraError if the download fails."""
-    try:
-      self.store.download_file(self.bucket, key, local)
-      return True
-    except Exception as e:
+  def _access_tags(self):
+    """{molecule: "public"/"private"} for every stored molecule (WS5.2): the project's own level, except
+    that projects written before WS5.2 may have a model-level access.json, whose tags still count."""
+    level = bucket_access(self.store, self.bucket, self.tmpdir)
+    sink = complete_index(self.store, self.bucket, self.base, self.tmpdir)
+    if sink is None:
       raise IsauraError(
-        f"Could not read {self.bucket}/{key}: check the model id, version and project name ({e})"
-      ) from e
-
-  def _load_metadata(self):
-    """Download and parse the access metadata file for this model.
-
-    Returns:
-        Tuple of (local_path, metadata_dict), or None on failure.
-    """
-    local = os.path.join(self.tmpdir, ACCESS_FILE)
-    acc = get_acc_key(self.base)
+        f"No stored data for {self.model_id}/{self.model_version} in {self.bucket}: "
+        "check the model id, version and project name"
+      )
     try:
-      if self._download_if_exists(acc, local):
-        with open(local, "r", encoding="utf-8") as f:
-          return (local, json.load(f))
-    except Exception as e:
-      logger.error(f"{e}. Possible causes -> 1. No project 2. Incorrect model id or version")
+      tags = dict.fromkeys((k.strip() for k in sink.keys() if k), level)
+    finally:
+      sink.close()
+    local = os.path.join(self.tmpdir, f"tags_{uuid.uuid4().hex}.json")
+    key = get_acc_key(self.base)
+    if download_if_exists(self.store, self.bucket, key, local):  # unreadable raises: never guess (P3)
+      with open(local, encoding="utf-8") as f:
+        records = json.load(f)
+      if not isinstance(records, list):
+        raise ValueError(f"{self.bucket}/{key}: expected a list of molecules")
+      for r in records:
+        inp = (r.get("input") or "").strip()
+        if inp in tags:
+          tags[inp] = str(r.get("access") or "").strip().lower()
+    return tags
 
   def _pull_batched(self, chunks, source_schema=None):
     """Write an iterable of DataFrames to the local bucket and register with the NNS service.
@@ -130,12 +132,11 @@ class _BaseTransfer:
       output_dimension=self._get_output_dimension(),
       source_schema=source_schema,
     )
-    access = bucket_access(self.store, self.bucket, self.tmpdir)  # fail before writing anything
+    bucket_access(self.store, self.bucket, self.tmpdir)  # P3: an unreadable access level fails before writing
     tp = 0
     apprx_inputs = []
     schema_cols = None
     mol_col = None
-    added_inputs = []
     for chunk in chunks:
       if chunk is None or chunk.empty:
         continue
@@ -145,12 +146,10 @@ class _BaseTransfer:
       added = wt.add_rows(chunk)
       tp += added
       if added:
-        added_inputs.extend(wt.last_added_inputs)
         if nns_enabled():  # S9: otherwise keep no copy of every molecule
           apprx_inputs.extend(chunk[mol_col].astype(str).tolist())
-    # C11: tag pulled molecules with the local bucket's access so they can be persisted later.
     with console.status("Storing to local MinIO...", spinner="dots"):
-      wt.finalize(access_inputs=added_inputs, access=access)
+      wt.finalize()
     if apprx_inputs:
       try:
         post_apprx(pd.DataFrame({"input": apprx_inputs}), self.collection)
@@ -161,38 +160,29 @@ class _BaseTransfer:
     )
     return (tp, 0)
 
-  def _copy(self, meta_list, read_rows):
-    """Route rows from the source bucket to the public and/or private buckets based on access metadata.
+  def _copy(self, tags, read_rows):
+    """Route rows from the source bucket to the public and/or private buckets by access tag.
 
     Reads all rows for the wanted inputs, splits them by access level ("private" →
     isaura-private, "public" → isaura-public; any other tag raises), and writes each subset via
     a _SinkWriter. Also registers all copied inputs with the NNS service.
 
     Args:
-        meta_list: List of dicts with "input" and "access" keys defining routing.
+        tags: {molecule: "public" or "private"} (see _access_tags).
         read_rows: Callable(wanted) yielding DataFrames of the stored rows, any order.
 
     Returns:
         Tuple of (rows_written_to_private, rows_written_to_public).
     """
     t0 = time.time()
-    route = {}
-    bad = []
-    for d in meta_list:
-      inp = (d.get("input") or "").strip()
-      if not inp:
-        continue
-      acc = str(d.get("access") or "").strip().lower()
-      if acc not in ("public", "private"):  # P3: fail closed, never default to public
-        bad.append((inp, d.get("access")))
-        continue
-      route[inp] = "priv" if acc == "private" else "pub"
-    if bad:
+    bad = [(m, a) for m, a in tags.items() if a not in ("public", "private")]
+    if bad:  # P3: fail closed, never default to public
       raise ValueError(
         f"[copy] {len(bad)} molecule(s) have an access tag other than 'public'/'private' "
         f"(e.g. {bad[0][0]!r}: {bad[0][1]!r}); fix access.json before persisting"
       )
-    all_wanted = list(route.keys())
+    route = {m: "priv" if a == "private" else "pub" for m, a in tags.items()}
+    all_wanted = list(route)
     logger.info(f"[copy] inputs={len(all_wanted)} rss={rss_mb():.0f}MB")
     has_priv = any((v == "priv" for v in route.values()))
     has_pub = any((v == "pub" for v in route.values()))
@@ -244,14 +234,9 @@ class _BaseTransfer:
         logger.debug(
           f"[copy] batch={n_batches} priv={tp} pub={tu} elapsed={time.time() - t0:.1f}s rss={rss_mb():.0f}MB"
         )
-    # Each bucket gets only the access tags of the molecules routed to it.
-    tags = {"priv": [], "pub": []}
-    for inp, r in route.items():
-      tags[r].append(inp)
-    if w_priv:
-      w_priv.finalize(access_inputs=tags["priv"], access="private")
-    if w_pub:
-      w_pub.finalize(access_inputs=tags["pub"], access="public")
+    for w in (w_priv, w_pub):
+      if w:
+        w.finalize()
     total = tp + tu
     if total > 0 and nns_enabled():
       try:
@@ -273,15 +258,13 @@ class _BaseTransfer:
 class IsauraCopy(_BaseTransfer):
   """Copies a model's data from a staging bucket to the public and/or private buckets.
 
-  Routing is determined by the access metadata: each input is sent to
-  isaura-public or isaura-private based on its "access" field.
+  The project's access level decides where its molecules go (WS5.2, see _access_tags).
   """
 
   def copy(self):
-    """Run the copy operation. Loads access metadata and routes rows to the right buckets."""
+    """Run the copy operation: route every stored molecule to the right bucket."""
     logger.debug(f"[copy] starting model={self.model_id} v={self.model_version} bucket={self.bucket}")
-    _, meta = self._load_metadata()
-    return self._copy(meta, self._read_rows)
+    return self._copy(self._access_tags(), self._read_rows)
 
   def _read_rows(self, wanted):
     """Stored rows for `wanted`, any order: the reader's engine (wide index, stream or DuckDB; S1)."""
@@ -374,35 +357,20 @@ class IsauraPush:
         os.remove(local)
 
   def _merge_bloom_index(self, local_store, src_bucket, cloud_store, dst_bucket, tmpdir):
-    """Load cloud bloom+index, merge local entries in, persist back to cloud. Returns (entries, chunks)."""
+    """Merge the local index and Bloom filter into the cloud's. Returns (entries, chunks)."""
     base = get_base(self.model_id, self.model_version)
-    # New-style wide models have index.sqlite; use its keys + load_index=False (skip the
-    # legacy cloud index.json download). Keys come back as None when there is no index.sqlite.
-    local_keys, rebuilt = read_complete_keys(local_store, src_bucket, base, tmpdir)
-    if local_keys is not None:
-      cloud_bi = BloomIndex(cloud_store, dst_bucket, base, os.path.join(tmpdir, "cloud"), load_index=False)
-      for k in local_keys:
-        cloud_bi.sbf.add(k)
-      cloud_bi._added = 1
-      cloud_bi.persist()
-      merged_entries = len(cloud_bi.sbf)
-      if rebuilt is not None:
-        # The relayed index.sqlite covered only the last local write; replace it with the complete one.
-        build_location_index(rebuilt, cloud_store, dst_bucket, base, replace=True)
-        rebuilt.close()
-    else:
-      # Legacy/narrow: merge the JSON index + bloom.
+    local = complete_index(local_store, src_bucket, base, tmpdir)
+    if local is None:
+      raise IsauraError(f"No chunk files for {base} in {src_bucket}: nothing to push.")
+    try:
       cloud_bi = BloomIndex(cloud_store, dst_bucket, base, os.path.join(tmpdir, "cloud"))
-      local_bi = BloomIndex(local_store, src_bucket, base, os.path.join(tmpdir, "local"))
-      if local_bi.index:
-        for k, v in local_bi.index.items():
-          if cloud_bi.index is not None and k not in cloud_bi.index:
-            cloud_bi.index[k] = v
-        for k in local_bi.index:
-          cloud_bi.sbf.add(k)
-      cloud_bi._added = 1
-      cloud_bi.persist()
-      merged_entries = len(cloud_bi.index or {})
+      build_location_index(local, cloud_store, dst_bucket, base)
+      for k in local.keys():
+        cloud_bi.sbf.add(k)
+    finally:
+      local.close()
+    cloud_bi.persist()
+    merged_entries = len(cloud_bi.sbf)
     # count cloud chunks from listing
     cloud_chunks = len(list_chunks(cloud_store, dst_bucket, base))
     logger.debug(f"[push] merged bloom+index: entries={merged_entries} chunks={cloud_chunks}")
@@ -412,7 +380,8 @@ class IsauraPush:
     """Upload all local Parquet chunks to cloud MinIO and merge the Bloom filter and index."""
     local_store = MinioStore()
     prefix = get_pref(self.model_id, self.model_version) + "/"
-    skip_suffixes = (BLOOM_FILENAME, INDEX_FILE, CATALOG_FILE)
+    # Merged or rewritten below; the old model-level access.json and index.json are not used any more.
+    skip_suffixes = (BLOOM_FILENAME, INDEX_SQLITE_FILE, INDEX_FILE, ACCESS_FILE, CATALOG_FILE)
     has_data = False
     for access, src_bucket in [("public", PUB), ("private", PRI)]:
       if not self._bucket_exists(local_store, src_bucket):

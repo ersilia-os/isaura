@@ -12,7 +12,7 @@ from rich.progress import (
   BarColumn, Progress, SpinnerColumn, TaskProgressColumn, TextColumn, TimeElapsedColumn, TimeRemainingColumn,
 )
 from isaura.const import (
-  ACCESS_FILE, BLOOM_FILENAME, INPUT_C as _INPUT_C, MAX_ROWS, WIDE_TARGET_FILE_BYTES,
+  BLOOM_FILENAME, INPUT_C as _INPUT_C, MAX_ROWS, WIDE_TARGET_FILE_BYTES,
   WIDE_TARGET_ROWGROUP_BYTES, WRITE_INPUT_CHUNK_ROWS,
 )
 from isaura.logging import console, logger
@@ -22,9 +22,9 @@ from isaura.parquet import (
   resolve_copy_types, resolve_write_types,
 )
 from isaura.utils import (
-  bind_temp_dirs, chunk_index, get_acc_key, get_base, hive_prefix, list_chunks, make_temp, release_temp_dirs,
+  bind_temp_dirs, chunk_index, get_base, hive_prefix, list_chunks, make_temp, release_temp_dirs,
 )
-from isaura.storage import bucket_access, download_if_exists, MinioStore
+from isaura.storage import bucket_access, MinioStore
 from isaura.index import (
   BloomIndex, build_location_index, LocationSink, molecule_keys, PendingKeys, resolve_output_dimension,
   upload_catalog_json,
@@ -72,9 +72,8 @@ class ChunkState:
     # {column_name: arrow type} from run_columns.csv; set by the writer once the
     # schema is known. Empty => fall back to per-column type inference.
     self.column_types = {}
-    # W4 location capture (wide-only): the writer attaches a LocationSink and rows'
-    # (chunk, row_group) are recorded as they are written. key_col is resolved from
-    # the schema on first capture. None => no capture (narrow / not wired).
+    # W4 location capture: the writer attaches a LocationSink and rows' (chunk, row_group)
+    # are recorded as they are written. key_col is resolved from the schema on first capture.
     self.loc_sink = None
     self.key_col = None
     self.state = {}
@@ -209,17 +208,25 @@ class ChunkState:
     tmp = local + ".tmp"
     writer = None
     rows = sum(len(p) for p in parts)
+    kc = next((c for c in _INPUT_C if c in schema_cols), None) if self.loc_sink is not None else None
+    mols = []
     try:
       for table in self._iter_tables(parts, schema_cols):
         if writer is None:
           writer = pq.ParquetWriter(tmp, table.schema, **ctor_kw)
         writer.write_table(table, **wt_kw)
+        if kc is not None:
+          mols.extend(table.column(kc).to_pylist())
     finally:
       if writer is not None:
         writer.close()
     os.replace(tmp, local)
     self.store.upload_file(local, self.bucket, os_key)
     self.uploaded_rows += rows
+    if mols:  # WS5.1: row groups as written, read back from the footer
+      md = pq.read_metadata(local)
+      rgs = [g for g in range(md.num_row_groups) for _ in range(md.row_group(g).num_rows)]
+      self.loc_sink.add(mols, idx, rgs)
     with contextlib.suppress(OSError):
       os.remove(local)
     return os_key
@@ -395,39 +402,10 @@ class ChunkState:
       remaining -= take
 
 
-def merge_access_records(store, bucket, base, tmpdir, inputs, access):
-  """Tag molecules `inputs` with `access` in a model's access.json; a molecule's newest tag wins (S2).
-
-  WS3.3: takes names, not one dict per molecule; records are built 50,000 at a time while saving."""
-  key = f"{base}/{ACCESS_FILE}"
-  local = os.path.join(tmpdir, ACCESS_FILE)
-  new = list(dict.fromkeys(inputs))  # first-seen order, no repeats
-  new_set = set(new)
-  old = []
-  if download_if_exists(store, bucket, key, local):
-    with open(local, encoding="utf-8") as f:
-      old = json.load(f)
-  old = [r for r in old if r.get("input") and r["input"] not in new_set]
-  n_old, total = len(old), len(old) + len(new)
-
-  def piece(i):
-    if i + 50_000 <= n_old:
-      return old[i : i + 50_000]
-    tail = [{"input": m, "access": access} for m in new[max(i - n_old, 0) : i + 50_000 - n_old]]
-    return old[i:n_old] + tail if i < n_old else tail
-
-  with open(local, "w", encoding="utf-8") as f:  # fast C encoder (dumps), in pieces so the text is never whole in memory
-    f.write("[")
-    for i in range(0, total, 50_000):
-      f.write((", " if i else "") + json.dumps(piece(i))[1:-1])
-    f.write("]")
-  store.upload_file(local, bucket, key)
-
-
 class WriteCore:
   """S2: what every writer does (isaura write, copy, persist, pull): skip molecules already stored,
-  buffer the new rows as DataFrames, write chunks, then the Bloom filter, indexes, access tags and
-  catalog.json. The caller builds the Bloom filter and chunk state, and picks the column types:
+  buffer the new rows as DataFrames, write chunks, then the index, the Bloom filter
+  and catalog.json. The caller builds the Bloom filter and chunk state, and picks the column types:
   strict for new data, lossless for copies.
 
   Args:
@@ -443,9 +421,8 @@ class WriteCore:
     self.bi, self.chunk_state = bi, chunk_state
     self.output_dimension = output_dimension
     self.column_types = column_types
-    # W4: wide writes capture (chunk, row group) locations for index.sqlite.
-    if getattr(chunk_state, "wide", False):
-      chunk_state.loc_sink = LocationSink(os.path.join(tmpdir, "loc_index.sqlite"))
+    # Every write captures (chunk, row group) locations for index.sqlite (W4, WS5.1).
+    self.loc_sink = chunk_state.loc_sink = LocationSink(os.path.join(tmpdir, "loc_index.sqlite"))
     self.pending = PendingKeys(bi, chunk_state)
     self.buffers = []
     self.buf_rows = 0
@@ -484,29 +461,25 @@ class WriteCore:
     if checkpoint:
       self.pending.checkpoint()  # P9: the filter is uploaded only after the rows it covers
 
-  def finalize(self, access_inputs=None, access=None):
-    """Store the remaining rows, then the Bloom filter, indexes, access tags and catalog.json.
+  def finalize(self):
+    """Store the remaining rows, then the index, the Bloom filter and catalog.json.
 
     Returns the model's molecule count after this write. The writer stays usable for another write
     (IsauraWriter allows repeated write calls); close() releases the location index.
     """
     self._flush(checkpoint=False)
     self.chunk_state.finalize_chunks()  # the open wide chunk (no-op for narrow)
-    build_location_index(getattr(self.chunk_state, "loc_sink", None), self.store, self.bucket, self.base)
+    build_location_index(self.loc_sink, self.store, self.bucket, self.base)
     self.pending.commit(everything=True)  # every row is uploaded by now
     self.bi.persist()
-    if access_inputs:
-      merge_access_records(self.store, self.bucket, self.base, self.tmpdir, access_inputs, access)
-    entries = len(self.bi.index) if self.bi.index is not None else len(self.bi.sbf)
+    entries = len(self.bi.sbf)
     chunks = len(self.chunk_state._list_chunks())
     upload_catalog_json(self.store, self.bucket, self.base, entries, chunks, self.tmpdir, self.output_dimension)
     return entries
 
   def close(self):
-    """Close the wide location index (a local SQLite file)."""
-    loc_sink = getattr(self.chunk_state, "loc_sink", None)
-    if loc_sink is not None:
-      loc_sink.close()
+    """Close the location index (a local SQLite file)."""
+    self.loc_sink.close()
 
 
 class _SinkWriter:
@@ -531,12 +504,11 @@ class _SinkWriter:
     self.model_id = model_id
     self.base = get_base(model_id, model_version)
     # Own subfolder: persist runs a public and a private writer side by side, and shared local
-    # files (index database, bloom, index.json) would mix their molecules.
+    # files (index database, bloom) would mix their molecules.
     self.tmpdir = os.path.join(tmpdir, f"sink_{uuid.uuid4().hex}")
     os.makedirs(self.tmpdir)
     self.store.ensure_bucket(self.bucket)
-    # W4: wide models track molecules via index.sqlite + bloom, not the JSON index.
-    self.bi = BloomIndex(self.store, self.bucket, self.base, self.tmpdir, load_index=not is_wide(output_dimension))
+    self.bi = BloomIndex(self.store, self.bucket, self.base, self.tmpdir)
     self.chunk_state = ChunkState(
       self.store, self.bucket, self.base, self.tmpdir, int(max_rows or MAX_ROWS), output_dimension=output_dimension
     )
@@ -553,10 +525,10 @@ class _SinkWriter:
     self.last_added_inputs = [] if df is None or df.empty else self.core.add(df)[0]
     return len(self.last_added_inputs)
 
-  def finalize(self, access_inputs=None, access=None):
+  def finalize(self):
     """Store the rest and finish the model (see WriteCore.finalize); a sink is used once."""
     try:
-      self.core.finalize(access_inputs, access)
+      self.core.finalize()
     finally:
       self.core.close()
 
@@ -571,7 +543,6 @@ class IsauraWriter:
       input_csv: Path to the CSV file containing model outputs.
       model_id: Ersilia model identifier.
       model_version: Model version string.
-      access: Access level for the stored data ("public" or "private").
       bucket: Target MinIO bucket. Defaults to the public bucket.
       endpoint: MinIO endpoint URL. Defaults to local MinIO.
       access_key: MinIO access key.
@@ -600,7 +571,6 @@ class IsauraWriter:
       )
     self.bucket = bucket
     self.base_prefix = get_base(self.model_id, model_version)
-    self.access_json_key = get_acc_key(self.base_prefix)
     self.store = MinioStore(endpoint=endpoint, access=access_key, secret=secret)
     self.store.require_bucket(self.bucket)
     self.tmpdir = make_temp("isaura_writer_")
@@ -611,16 +581,14 @@ class IsauraWriter:
       required=True,
     )
     self.max_rows = int(chunk_row_limit(self.output_dimension))
-    self.access = self._read_bucket_access()
-    # W4: wide models track molecules via index.sqlite + bloom, not the JSON index — skip
-    # loading/writing it (saves ~300 MB RAM on wide writes). Narrow keeps the JSON index.
+    # P3: only a truly absent project access.json means public; unreadable or unknown values raise.
+    self.access = bucket_access(self.store, self.bucket, self.tmpdir)
     self.bi = BloomIndex(
       self.store,
       self.bucket,
       self.base_prefix,
       self.tmpdir,
       bloom_filename=BLOOM_FILENAME,
-      load_index=not is_wide(self.output_dimension),
     )
     self.chunk_state = ChunkState(
       self.store,
@@ -639,27 +607,20 @@ class IsauraWriter:
       f"writer init: bucket={self.bucket} base={self.base_prefix} csv={self.input_csv} output_dim={self.output_dimension} chunk_limit={self.max_rows}"
     )
 
-  def _read_bucket_access(self):
-    """Resolve access level: hardcoded for canonical buckets, read from access.json for custom ones.
-
-    P3: only a truly absent access.json means public; unreadable or unknown values raise."""
-    return bucket_access(self.store, self.bucket, self.tmpdir)
-
   def write(self, df=None, show_progress: bool = True):
     """Write model outputs to MinIO, skipping rows already in the store.
 
     Reads from self.input_csv by default. Pass a DataFrame via df to write
     from memory instead. Deduplicates against the Bloom filter, buffers new
-    rows, flushes to Parquet chunks, and finalises the Bloom filter, access
-    metadata, and catalog.json when done.
+    rows, flushes to Parquet chunks, and finalises the index, the Bloom filter
+    and catalog.json when done.
 
     Args:
         df: Optional DataFrame to write instead of reading from input_csv.
         show_progress: Whether to display a Rich progress bar.
     """
     rows_in = blanks = 0
-    new = []
-    old_entries = len(self.bi.index) if self.bi.index is not None else len(self.bi.sbf)
+    old_entries = len(self.bi.sbf)
     if df is not None:
       total_rows = len(df)
       chunk_iter = (
@@ -696,8 +657,7 @@ class IsauraWriter:
       for chunk in chunk_iter:
         if chunk is None or chunk.empty:
           continue
-        added, n_blank = self.core.add(chunk, source=src)
-        new.extend(added)
+        _, n_blank = self.core.add(chunk, source=src)
         blanks += n_blank
         rows_in += len(chunk)
         if progress is not None and task_id is not None:
@@ -705,7 +665,7 @@ class IsauraWriter:
     finally:
       if progress is not None:
         progress.__exit__(None, None, None)
-    entries = self.core.finalize(new, self.access)
+    entries = self.core.finalize()
     actual_new = entries - old_entries
     actual_dupes = rows_in - blanks - actual_new
     dupes_str = f", [dim]{actual_dupes} duplicates skipped[/dim]" if actual_dupes else ""

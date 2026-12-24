@@ -21,7 +21,7 @@ This guide focuses on **local setup failures**, **stale artifacts**, and **slow 
 ### Old artifacts keep getting reused unexpectedly
 - Objects still exist in MinIO buckets
 - Local state directory not cleared (e.g. `~/isaura`)
-- Index/metadata left behind (`index.json`, `access.json`, bloom)
+- Index/metadata left behind (`index.sqlite`, `bloom.pkl`)
 
 ### Second run is still slow
 - ANN index not ready
@@ -193,7 +193,7 @@ curl -X POST "http://127.0.0.1:8080/build_index?collection=eosxxxx_v1&rebuild=1"
 
 ### “inputs not indexed” error on read
 
-This happens when you request inputs that are missing from `index.json`.
+This happens when you request inputs that are not stored for the model.
 
 Fix:
 

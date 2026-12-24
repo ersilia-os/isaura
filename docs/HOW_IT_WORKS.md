@@ -37,7 +37,7 @@ Isaura organizes data in **projects**, backed by MinIO buckets.
 - `isaura-private` — finalized, restricted precalculations
 
 ### Project buckets
-Custom project buckets (e.g. `ersilia-hiv`) are **staging areas**. You write data there first, then use `isaura persist` to route molecules into the canonical buckets based on their access tag (`public` → `isaura-public`, `private` → `isaura-private`).
+Custom project buckets (e.g. `ersilia-hiv`) are **staging areas**. You write data there first, then use `isaura persist` to copy them into the canonical bucket that matches the project's access level (`public` → `isaura-public`, `private` → `isaura-private`).
 
 ---
 
@@ -51,8 +51,7 @@ Example structure for a single model and version:
     v1/
       tranches/
         bloom.pkl           ← Bloom filter for fast membership checks
-        index.json          ← maps molecule → (row, chunk) coordinates
-        access.json         ← access tag per molecule (public/private)
+        index.sqlite        ← maps molecule → (chunk, row group)
         catalog.json        ← entry count + chunk count metadata
         data/
           col=A/row=0/
@@ -92,13 +91,15 @@ This allows Isaura to quickly rule out missing inputs before doing any Parquet s
 
 ## Access control with `access.json`
 
-Each `(bucket, model, version)` stores:
+Each project has one access level, `public` or `private`, set by `isaura create` and stored in:
 
 ```
-<bucket>/<model_id>/<version>/tranches/access.json
+<bucket>/access.json
 ```
 
-This file records each molecule's access classification (`public` or `private`). When you run `isaura persist`, isaura reads this file and routes molecules to `isaura-public` or `isaura-private` accordingly.
+When you run `isaura persist`, every molecule in the project goes to the bucket for that level. To keep public and private molecules apart, use two projects.
+
+Older versions also wrote one `access.json` per model, with a tag per molecule. Isaura no longer writes it, but `persist` still follows its tags where it exists.
 
 ---
 
@@ -106,7 +107,7 @@ This file records each molecule's access classification (`public` or `private`).
 
 When you run `isaura persist -m eos8a4x -v v1 -pn myproject`, isaura:
 
-1. Reads `myproject/eos8a4x/v1/tranches/access.json`
-2. For each molecule, routes it to `isaura-public` or `isaura-private` based on its access tag
+1. Reads the project's access level from `myproject/access.json`
+2. Copies its molecules to `isaura-public` or `isaura-private`, according to that level
 3. Updates the Bloom filter and index in the destination bucket
 4. Uploads an updated `catalog.json`

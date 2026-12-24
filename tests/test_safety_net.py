@@ -15,8 +15,8 @@ import pandas as pd
 import pytest
 
 from conftest import LOCAL_PRI, LOCAL_PUB, set_project_access
-from isaura.index import BloomIndex, read_index_keys
-from isaura.const import ACCESS_FILE, CATALOG_FILE
+from isaura.index import BloomIndex
+from isaura.const import ACCESS_FILE, CATALOG_FILE, INDEX_FILE, INDEX_SQLITE_FILE
 from isaura.errors import IsauraError
 from isaura.write import IsauraWriter
 from isaura.read import IsauraReader
@@ -80,7 +80,7 @@ def read(model, version, bucket, inputs):
 def seen(store, bucket, model, version, inputs):
   """Which inputs the stored Bloom filter claims."""
   with tempfile.TemporaryDirectory() as d:
-    bi = BloomIndex(store, bucket, get_base(model, version), d, load_index=False)
+    bi = BloomIndex(store, bucket, get_base(model, version), d)
     return {i for i in inputs if bi.seen(i)}
 
 
@@ -183,7 +183,7 @@ def test_c3_molecule_in_bloom_without_row_is_padded_and_reported(project, monkey
   b, v, store = project["bucket"], project["version"], project["store"]
   write(model, v, b, rows(range(5)))
   with tempfile.TemporaryDirectory() as d:  # the filter claims GHOST, no chunk holds it
-    bi = BloomIndex(store, b, get_base(model, v), d, load_index=False)
+    bi = BloomIndex(store, b, get_base(model, v), d)
     bi.register("GHOST")
     bi.persist()
   force_stream(monkeypatch, stream)
@@ -300,24 +300,49 @@ def test_integer_column_rejects_fractions(project):
 
 # --- persist ------------------------------------------------------------------------------------
 def stored_index_keys(store, bucket, model, version):
-  """Molecules listed in the model's exact index: index.sqlite (wide) or index.json (narrow)."""
-  base = get_base(model, version)
+  """Molecules listed in the model's stored index.sqlite, as it is."""
+  import sqlite3
+
   with tempfile.TemporaryDirectory() as d:
-    keys = read_index_keys(store, bucket, base, d)
-    if keys is None:
-      keys = list(BloomIndex(store, bucket, base, d).index or {})
-  return set(keys)
+    local = os.path.join(d, INDEX_SQLITE_FILE)
+    store.download_file(bucket, f"{get_base(model, version)}/{INDEX_SQLITE_FILE}", local)
+    conn = sqlite3.connect(local)
+    keys = {r[0] for r in conn.execute("SELECT key FROM loc")}
+    conn.close()
+  return keys
+
+
+def model_files(store, bucket, model, version):
+  """Names of the model's metadata files (everything but its chunks)."""
+  keys = [o["Key"] for o in store.list_keys(bucket, f"{get_base(model, version)}/")]
+  return {k.rsplit("/", 1)[-1] for k in keys if not k.endswith(".parquet")}
+
+
+def put_json(store, bucket, key, value):
+  with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+    json.dump(value, f)
+  store.upload_file(f.name, bucket, key)
+  os.remove(f.name)
+
+
+def put_old_tags(store, bucket, model, version, tags):
+  """A model-level access.json, as isaura wrote it before WS5.2."""
+  put_json(store, bucket, f"{get_base(model, version)}/{ACCESS_FILE}",
+           [{"input": m, "access": a} for m, a in tags.items()])
+
+
+def persist(model, version, bucket):
+  with IsauraCopy(model_id=model, model_version=version, bucket=bucket) as c:
+    return c.copy()
 
 
 def persist_mixed_project(project, model, rows):
-  """Write 10 public then 10 private molecules into a project and persist it."""
+  """Persist a project from before WS5.2 whose old tags mix 10 public and 10 private molecules."""
   b, v, store = project["bucket"], project["version"], project["store"]
-  write(model, v, b, rows(range(0, 10)))
-  set_project_access(store, b, "private")
-  write(model, v, b, rows(range(10, 20)))
-  with IsauraCopy(model_id=model, model_version=v, bucket=b) as c:
-    counts = c.copy()
-  return [mol(i) for i in range(0, 10)], [mol(i) for i in range(10, 20)], counts
+  write(model, v, b, rows(range(20)))
+  public, private = [mol(i) for i in range(10)], [mol(i) for i in range(10, 20)]
+  put_old_tags(store, b, model, v, {**dict.fromkeys(public, "public"), **dict.fromkeys(private, "private")})
+  return public, private, persist(model, v, b)
 
 
 @pytest.mark.parametrize("model,rows", KINDS)
@@ -332,30 +357,192 @@ def test_persist_routes_public_and_private_molecules(project, model, rows):
   pd.testing.assert_frame_equal(read(model, v, LOCAL_PRI, private), read(model, v, b, private))
 
 
-def stored_access_tags(store, bucket, model, version):
-  with tempfile.TemporaryDirectory() as d:
-    local = os.path.join(d, ACCESS_FILE)
-    store.download_file(bucket, f"{get_base(model, version)}/{ACCESS_FILE}", local)
-    with open(local) as f:
-      return {r["input"]: r["access"] for r in json.load(f)}
+@pytest.mark.parametrize("model,rows", KINDS)
+@pytest.mark.parametrize("level", ["public", "private"])
+def test_ws5_persist_follows_the_project_level(project, model, rows, level):
+  b, v, store = project["bucket"], project["version"], project["store"]
+  set_project_access(store, b, level)
+  write(model, v, b, rows(range(6)))
+  assert model_files(store, b, model, v) == {"bloom.pkl", INDEX_SQLITE_FILE, CATALOG_FILE}  # no tags, no index.json
+  assert persist(model, v, b) == ((6, 0) if level == "private" else (0, 6))
+  everything = [mol(i) for i in range(6)]
+  yes, no = (LOCAL_PRI, LOCAL_PUB) if level == "private" else (LOCAL_PUB, LOCAL_PRI)
+  assert seen(store, yes, model, v, everything) == set(everything)
+  assert seen(store, no, model, v, everything) == set()
+  assert ACCESS_FILE not in model_files(store, yes, model, v)
 
 
 @pytest.mark.parametrize("model,rows", KINDS)
-def test_persist_gives_each_bucket_only_its_own_access_tags(project, model, rows):
-  v, store = project["version"], project["store"]
-  public, private, _ = persist_mixed_project(project, model, rows)
-  assert stored_access_tags(store, LOCAL_PUB, model, v) == dict.fromkeys(public, "public")
-  assert stored_access_tags(store, LOCAL_PRI, model, v) == dict.fromkeys(private, "private")
+def test_ws5_old_tags_win_and_unlisted_molecules_follow_the_project(project, model, rows):
+  b, v, store = project["bucket"], project["version"], project["store"]
+  set_project_access(store, b, "private")
+  write(model, v, b, rows(range(6)))
+  put_old_tags(store, b, model, v, {mol(0): "public", mol(1): "private"})
+  assert persist(model, v, b) == (5, 1)
+  everything = [mol(i) for i in range(6)]
+  assert seen(store, LOCAL_PUB, model, v, everything) == {mol(0)}
+  assert seen(store, LOCAL_PRI, model, v, everything) == set(everything[1:])
 
-  # A second project persisting into the same model adds to the tags instead of replacing them.
-  other = f"proj-{uuid.uuid4().hex[:10]}"
-  store.ensure_bucket(other)
-  set_project_access(store, other, "public")
-  write(model, v, other, rows(range(20, 25)))
-  with IsauraCopy(model_id=model, model_version=v, bucket=other) as c:
-    c.copy()
-  more = [mol(i) for i in range(20, 25)]
-  assert stored_access_tags(store, LOCAL_PUB, model, v) == dict.fromkeys(public + more, "public")
+
+@pytest.mark.parametrize("problem", ["unreadable", "corrupt", "not-a-list"])
+def test_ws5_persist_stops_when_old_tags_cannot_be_read(project, monkeypatch, problem):
+  # Guessing the project level here could publish a molecule tagged private.
+  b, v, store = project["bucket"], project["version"], project["store"]
+  write(NARROW, v, b, narrow_rows(range(3)))
+  key = f"{get_base(NARROW, v)}/{ACCESS_FILE}"
+  if problem == "corrupt":
+    store.client.put_object(Bucket=b, Key=key, Body=b"[{")
+  else:
+    put_json(store, b, key, {} if problem == "not-a-list" else [{"input": mol(0), "access": "private"}])
+  if problem == "unreadable":
+    fail_downloads(monkeypatch, b, key)
+  with pytest.raises(Exception):
+    persist(NARROW, v, b)
+  assert not seen(store, LOCAL_PUB, NARROW, v, [mol(i) for i in range(3)])
+
+
+def test_ws5_removed_molecule_loses_its_old_tag(project, tmp_path):
+  # Removed, then written again into what is now a private project: the old "public" tag must not count.
+  b, v, store = project["bucket"], project["version"], project["store"]
+  write(NARROW, v, b, narrow_rows(range(4)))
+  put_old_tags(store, b, NARROW, v, {mol(i): "public" for i in range(4)})
+  assert remove_mols(NARROW, v, b, [2], tmp_path) == (1, 0)
+  set_project_access(store, b, "private")
+  write(NARROW, v, b, narrow_rows([2]))
+  assert persist(NARROW, v, b) == (1, 3)
+  assert seen(store, LOCAL_PUB, NARROW, v, [mol(2)]) == set()
+
+
+def test_ws5_persist_of_an_absent_model_says_so(project):
+  with pytest.raises(IsauraError, match="No stored data"):
+    persist(NARROW, project["version"], project["bucket"])
+
+
+def make_legacy_narrow(store, bucket, version, ids):
+  """A narrow model as isaura 2.4.x left it: index.json, no index.sqlite."""
+  base = get_base(NARROW, version)
+  store.client.delete_object(Bucket=bucket, Key=f"{base}/{INDEX_SQLITE_FILE}")
+  put_json(store, bucket, f"{base}/{INDEX_FILE}", {mol(i): [1, 1] for i in ids})
+
+
+def test_ws5_legacy_narrow_model_works_and_its_next_write_upgrades_it(project, tmp_path):
+  from isaura.admin import IsauraInspect
+
+  b, v, store = project["bucket"], project["version"], project["store"]
+  write(NARROW, v, b, narrow_rows(range(5)))
+  make_legacy_narrow(store, b, v, range(5))
+  old = [mol(i) for i in range(5)]
+  assert list(read(NARROW, v, b, old)["key"]) == [f"key{i:04d}" for i in range(5)]
+  insp = IsauraInspect(project_name=b)
+  assert set(insp.load_index(b, NARROW, v)) == set(old)  # from index.json
+  assert persist(NARROW, v, b) == (0, 5)  # molecules listed from the chunk files
+  write(NARROW, v, b, narrow_rows(range(5, 8)))
+  assert model_files(store, b, NARROW, v) == {"bloom.pkl", INDEX_SQLITE_FILE, CATALOG_FILE}
+  stored, truth = index_locations(store, b, NARROW, v)
+  assert stored == truth and set(stored) == {mol(i) for i in range(8)}
+  assert set(insp.load_index(b, NARROW, v)) == set(stored)
+  assert catalog_entries(store, b, NARROW, v) == 8
+
+
+def test_ws5_narrow_index_has_exact_row_groups(project, monkeypatch):
+  # Several row groups per chunk and several chunks: every location matches the stored files.
+  monkeypatch.setattr("isaura.write.chunk_write_batch_rows", lambda dim: 4)
+  b, v, store = project["bucket"], project["version"], project["store"]
+  with IsauraWriter(input_csv=None, model_id=NARROW, model_version=v, bucket=b) as w:
+    w.max_rows = w.chunk_state.max_rows = 10
+    w.write(df=narrow_rows(range(23)), show_progress=False)
+  stored, truth = index_locations(store, b, NARROW, v)
+  assert stored == truth and len(stored) == 23
+  assert len({c for c, _ in stored.values()}) == 3 and {g for _, g in stored.values()} == {0, 1, 2}
+
+
+def index_layout(store, bucket, model, version, edit=None):
+  """(loc table SQL, names of extra indexes) of the stored index.sqlite; edit(conn) changes it first."""
+  import sqlite3
+
+  key = f"{get_base(model, version)}/{INDEX_SQLITE_FILE}"
+  with tempfile.TemporaryDirectory() as d:
+    local = os.path.join(d, INDEX_SQLITE_FILE)
+    store.download_file(bucket, key, local)
+    conn = sqlite3.connect(local)
+    if edit is not None:
+      edit(conn)
+      conn.commit()
+    sql = dict(conn.execute("SELECT name, sql FROM sqlite_master WHERE type='table'"))["loc"]
+    extra = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index' AND sql IS NOT NULL")]
+    conn.close()
+    if edit is not None:
+      store.upload_file(local, bucket, key)
+  return sql, extra
+
+
+@pytest.mark.parametrize("model,rows", KINDS)
+def test_ws5_index_stores_each_name_once_and_converts_older_ones(project, model, rows):
+  b, v, store = project["bucket"], project["version"], project["store"]
+  write(model, v, b, rows(range(6)))
+  sql, extra = index_layout(store, b, model, v)
+  assert "WITHOUT ROWID" in sql and extra == []
+
+  def older(conn):  # the layout before WS5.3, with a blank name as old files may hold
+    conn.execute("CREATE TABLE t AS SELECT * FROM loc")
+    conn.execute("DROP TABLE loc")
+    conn.execute("CREATE TABLE loc (key TEXT, chunk INTEGER, rg INTEGER)")
+    conn.execute("INSERT INTO loc SELECT * FROM t")
+    conn.execute("INSERT INTO loc VALUES (NULL, 1, 0)")
+    conn.execute("DROP TABLE t")
+    conn.execute("CREATE UNIQUE INDEX idx_loc_key ON loc(key)")
+
+  assert index_layout(store, b, model, v, edit=older)[1] == ["idx_loc_key"]
+  asked = [mol(i) for i in (4, 0, 2)]
+  assert list(read(model, v, b, asked)["key"]) == ["key0004", "key0000", "key0002"]  # still readable
+  write(model, v, b, rows(range(6, 9)))
+  sql, extra = index_layout(store, b, model, v)
+  assert "WITHOUT ROWID" in sql and extra == []
+  stored, _ = index_locations(store, b, model, v, complete=False)
+  assert set(stored) == {mol(i) for i in range(9)}
+
+
+@pytest.mark.parametrize("model,rows", KINDS)
+def test_ws5_push_merges_the_remote_index(s3, fake_models, monkeypatch, model, rows):
+  # Two machines push to one model: the remote index lists both, at their true locations.
+  import isaura.transfer
+
+  v, machine2 = _unique_version(), f"machine2-{uuid.uuid4().hex[:8]}"
+  write(model, v, LOCAL_PUB, rows(range(8)))
+  put_old_tags(s3, LOCAL_PUB, model, v, {mol(0): "public"})
+  IsauraPush(model, v, LOCAL_PUB).push()
+  s3.ensure_bucket(machine2)
+  with monkeypatch.context() as m:
+    m.setattr(isaura.transfer, "PUB", machine2)
+    write(model, v, machine2, rows(range(8, 12)))
+    IsauraPush(model, v, machine2).push()
+  IsauraPush(model, v, LOCAL_PUB).push()  # pushing the same chunks again changes nothing
+  stored, truth = index_locations(s3, CLOUD_PUB, model, v)
+  assert stored == truth and set(stored) == {mol(i) for i in range(12)}
+  assert model_files(s3, CLOUD_PUB, model, v) == {"bloom.pkl", INDEX_SQLITE_FILE, CATALOG_FILE}
+  assert catalog_entries(s3, CLOUD_PUB, model, v) == 12
+
+
+def test_ws5_push_replacing_a_remote_chunk_drops_its_old_locations(s3, fake_models):
+  # Chunk numbers of 2.4.x (1, 2, ...) can repeat across machines: the pushed file replaces the remote one.
+  v = _unique_version()
+  base = get_base(WIDE, v)
+
+  def renamed_push(ids):
+    write(WIDE, v, LOCAL_PUB, wide_rows(ids))
+    old = chunk_keys(s3, LOCAL_PUB, WIDE, v)[0]
+    new = f"{old.rsplit('/', 1)[0]}/chunk_1.parquet"
+    s3.client.copy_object(Bucket=LOCAL_PUB, Key=new, CopySource={"Bucket": LOCAL_PUB, "Key": old})
+    for k in (old, f"{base}/{INDEX_SQLITE_FILE}"):
+      s3.client.delete_object(Bucket=LOCAL_PUB, Key=k)
+    IsauraPush(WIDE, v, LOCAL_PUB).push()
+    for o in list(s3.list_keys(LOCAL_PUB, f"{base}/")):
+      s3.client.delete_object(Bucket=LOCAL_PUB, Key=o["Key"])
+
+  renamed_push(range(5))
+  renamed_push(range(5, 9))
+  stored, truth = index_locations(s3, CLOUD_PUB, WIDE, v)
+  assert stored == truth and set(stored) == {mol(i) for i in range(5, 9)}
 
 
 @pytest.mark.parametrize("model,rows", KINDS)
@@ -493,8 +680,8 @@ def later_chunk_key(key):
 
 @pytest.mark.parametrize("model,rows,stored", [
   pytest.param(NARROW, narrow_rows, "bloom.pkl", id="narrow-bloom"),
-  pytest.param(NARROW, narrow_rows, "index.json", id="narrow-index"),
-  pytest.param(NARROW, narrow_rows, ACCESS_FILE, id="narrow-access"),
+  pytest.param(NARROW, narrow_rows, "index.sqlite", id="narrow-index"),
+  pytest.param(WIDE, wide_rows, "index.sqlite", id="wide-index"),
   pytest.param(WIDE, wide_rows, "bloom.pkl", id="wide-bloom"),
 ])
 def test_p6_write_aborts_when_stored_file_is_unreadable(project, monkeypatch, model, rows, stored):
@@ -602,13 +789,6 @@ def test_p3_writer_project_access_file_unreadable_or_absent(project, monkeypatch
     IsauraWriter(input_csv=None, model_id=NARROW, model_version=v, bucket=b)
 
 
-def test_p3_writer_raises_when_access_tags_fail_to_upload(project, monkeypatch):
-  b, v = project["bucket"], project["version"]
-  fail_uploads(monkeypatch, f"/{ACCESS_FILE}")
-  with pytest.raises(RuntimeError, match="simulated"):
-    write(NARROW, v, b, narrow_rows(range(3)))
-
-
 # --- Input handling (C1, C2) --------------------------------------------------------------------
 @pytest.mark.parametrize("model,rows", KINDS)
 def test_c1_padded_input_is_stored_stripped_and_readable(project, model, rows):
@@ -682,7 +862,7 @@ def test_c12_inspect_without_molecule_column_raises(project, tmp_path):
 def test_c12_inspect_uses_bloom_filter_like_read(project, tmp_path):
   b, v, store = project["bucket"], project["version"], project["store"]
   write(NARROW, v, b, narrow_rows(range(3)))
-  store.client.delete_object(Bucket=b, Key=f"{get_base(NARROW, v)}/index.json")  # read never needs it
+  store.client.delete_object(Bucket=b, Key=f"{get_base(NARROW, v)}/index.sqlite")  # read never needs it
   assert len(read(NARROW, v, b, [mol(1)])) == 1
   assert _inspect_inputs(b, NARROW, v, tmp_path, "input", [mol(1)]) == [mol(1)]
 
@@ -692,11 +872,12 @@ def pull_from(monkeypatch, src, model, version, dst, inputs, tmp_path):
   """Pull from 'cloud' bucket src into local bucket dst (one MinIO plays both stores)."""
   import isaura.transfer as transfer
   real = transfer.IsauraReader
-  monkeypatch.setattr(transfer, "IsauraReader", lambda **kw: real(**{**kw, "bucket": src}))
   csv_in = tmp_path / "pull.csv"
   pd.DataFrame({"input": inputs}).to_csv(csv_in, index=False)
-  with transfer.IsauraPull(model, version, dst, str(csv_in)) as p:
-    return p.pull()
+  with monkeypatch.context() as m:
+    m.setattr(transfer, "IsauraReader", lambda **kw: real(**{**kw, "bucket": src}))
+    with transfer.IsauraPull(model, version, dst, str(csv_in)) as p:
+      return p.pull()
 
 
 @pytest.mark.parametrize("model,rows", KINDS)
@@ -714,16 +895,15 @@ def test_c11_pull_counts_only_molecules_added_this_run(project, monkeypatch, tmp
   assert catalog_entries(store, dst, model, v) == 6
 
 
-@pytest.mark.parametrize("dst,access", [(LOCAL_PUB, "public"), (LOCAL_PRI, "private"), ("project", "private")])
-def test_c11_pulled_model_has_access_tags(project, monkeypatch, tmp_path, dst, access):
+@pytest.mark.parametrize("access", ["public", "private"])
+def test_c11_pulled_model_can_be_persisted(project, monkeypatch, tmp_path, access):
   b, v, store = project["bucket"], project["version"], project["store"]
   write(NARROW, v, b, narrow_rows(range(4)))
-  if dst == "project":
-    dst = f"proj-{uuid.uuid4().hex[:10]}"
-    store.ensure_bucket(dst)
-    set_project_access(store, dst, "private")
+  dst = f"proj-{uuid.uuid4().hex[:10]}"
+  store.ensure_bucket(dst)
+  set_project_access(store, dst, access)
   pull_from(monkeypatch, b, NARROW, v, dst, [mol(i) for i in range(4)], tmp_path)
-  assert stored_access_tags(store, dst, NARROW, v) == {mol(i): access for i in range(4)}
+  assert persist(NARROW, v, dst) == ((4, 0) if access == "private" else (0, 4))
 
 
 # --- Layout from the stored catalog (C6) --------------------------------------------------------
@@ -938,8 +1118,7 @@ def test_k8_index_lists_every_write_session(project):
   everything = [mol(i) for i in range(20)]
   stored, truth = index_locations(store, b, WIDE, v)
   assert stored == truth and set(stored) == set(everything)
-  with tempfile.TemporaryDirectory() as d:
-    assert set(read_index_keys(store, b, get_base(WIDE, v), d)) == set(everything)
+  assert stored_index_keys(store, b, WIDE, v) == set(everything)
   with reader_for(WIDE, v, b) as r:
     assert r._compute_wide_locations(everything) is not None, "reader fell back to a full scan"
 
@@ -989,14 +1168,6 @@ def remove_mols(model, v, b, ids, tmp_path):
     return r.remove(show_progress=False)
 
 
-def stored_json_index(store, bucket, model, version):
-  with tempfile.TemporaryDirectory() as d:
-    local = os.path.join(d, "index.json")
-    store.download_file(bucket, f"{get_base(model, version)}/index.json", local)
-    with open(local) as f:
-      return json.load(f)
-
-
 def chunk_keys(store, bucket, model, version):
   return sorted(o["Key"] for o in store.list_keys(bucket, f"{get_base(model, version)}/") if o["Key"].endswith(".parquet"))
 
@@ -1013,7 +1184,7 @@ def test_c9_remove_keeps_molecules_missing_from_a_stale_index_json(project, tmp_
   assert remove_mols(WIDE, v, b, [2, 12], tmp_path) == (2, 0)
   survivors = [mol(i) for i in range(20) if i not in (2, 12)]
   assert seen(store, b, WIDE, v, [mol(i) for i in range(20)]) == set(survivors)
-  assert stored_json_index(store, b, WIDE, v) == dict.fromkeys(survivors, [1, 1])
+  assert INDEX_FILE not in model_files(store, b, WIDE, v)  # one index per model (WS5.1)
   assert stored_index_keys(store, b, WIDE, v) == set(survivors)
   assert catalog_entries(store, b, WIDE, v) == 18
   assert list(read(WIDE, v, b, survivors)["input"]) == survivors
@@ -1777,18 +1948,6 @@ def test_s4_a_model_id_limits_the_listing(project):
 
 
 # --- S2/S3: one writer core ------------------------------------------------------------------------
-@pytest.mark.parametrize("model,rows", KINDS)
-def test_s2_write_merges_access_tags_once_per_molecule(project, model, rows):
-  b, v, store = project["bucket"], project["version"], project["store"]
-  write(model, v, b, rows(range(0, 3)))
-  set_project_access(store, b, "private")
-  write(model, v, b, rows(range(0, 5)))  # 0-2 already stored: only 3-4 are new
-  tags = stored_access_tags(store, b, model, v)
-  assert tags == {**{mol(i): "public" for i in range(3)}, **{mol(i): "private" for i in (3, 4)}}
-  raw = json.loads(store.client.get_object(Bucket=b, Key=f"{get_base(model, v)}/{ACCESS_FILE}")["Body"].read())
-  assert len(raw) == 5  # one record per molecule
-
-
 @pytest.mark.parametrize("model,rows", KINDS)
 def test_s1_streamed_ordered_read_matches_the_small_read(project, model, rows, monkeypatch):
   # S1: large reads (streamed, reordered on disk) return exactly what small reads return.

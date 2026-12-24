@@ -1,7 +1,6 @@
 """Reading: IsauraReader (DuckDB, streaming and wide paths, reordering) and IsauraChecker."""
 
 import csv
-import json
 import os
 import pandas as pd
 import pyarrow as pa
@@ -22,13 +21,13 @@ from isaura import cache as _cache
 from isaura.errors import IsauraError
 from isaura.logging import logger
 from isaura.metadata import fetch_schema_from_github
-from isaura.nns import get_apprx, group_inputs, require_nns
+from isaura.nns import get_apprx, require_nns
 from isaura.parquet import is_wide, list_parquet_keys
 from isaura.progress import ReadProgress, StreamingCsvSink
 from isaura.query import query_batched
 from isaura.stream import stream_parquet_filtered
 from isaura.utils import (
-  avail_mem, bind_temp_dirs, get_base, get_coll, get_idx_key, get_pref, hive_prefix, make_temp,
+  avail_mem, bind_temp_dirs, get_base, get_coll, get_pref, hive_prefix, make_temp,
   release_temp_dirs, rss_mb,
 )
 from isaura.storage import DuckDBMinio, MinioStore
@@ -141,7 +140,6 @@ class IsauraReader:
     self.base = get_base(self.model_id, model_version)
     self.pref = get_pref(self.model_id, self.model_version)
     self.collection = get_coll(self.model_id, self.model_version)
-    self.index_key = get_idx_key(self.base)
     self.tmpdir = make_temp("isaura_reader_")
     bind_temp_dirs(self, self.tmpdir)
     self.store = MinioStore(endpoint=self.endpoint, access=access_key, secret=secret)
@@ -153,7 +151,6 @@ class IsauraReader:
       self.base,
       self.tmpdir,
       bloom_filename=BLOOM_FILENAME,
-      load_index=False,
       cache=True,
     )
     # C6: layout from the stored catalog.json first, GitHub only as a fallback.
@@ -234,23 +231,23 @@ class IsauraReader:
     # Only the input_csv path (df=None) is cached; a df may differ on every call.
     if df is None and hasattr(self, "_cached_prepare"):
       return self._cached_prepare
-    index = None
     unstored = set()
     t0 = time.time()
     wanted, header = self._wanted(df=df)
     if self.approximate:
       require_nns()  # S9: fail before downloading the index
-      logger.debug(f"[read:prepare] approximate mode — loading index for collection={self.collection}")
-      index = self._load_index()
-      if index and len(index) < MIN_NNS_RESULT_SIZE:
+      logger.debug(f"[read:prepare] approximate mode — collection={self.collection}")
+      if len(self.bi.sbf) < MIN_NNS_RESULT_SIZE:
         raise IsauraError(
-          f"Approximate search needs at least {MIN_NNS_RESULT_SIZE} stored molecules, found {len(index)}."
+          f"Approximate search needs at least {MIN_NNS_RESULT_SIZE} stored molecules, found {len(self.bi.sbf)}."
         )
       st = time.perf_counter()
       wanted = get_apprx(wanted, self.collection)
       et = time.perf_counter()
       logger.debug(f"Approximate inputs are retrieved {len(wanted)} in {et - st:.2f} seconds!")
-      group_inputs(wanted, index, bloom=self.bi)
+      lost = [v for v in wanted if not self.bi.seen(v)]
+      if lost:
+        raise IsauraError(f"inputs not indexed: {lost[:5]} total_missing={len(lost)}")
     else:
       logger.debug(f"[read:prepare] exact mode — checking bloom filter for {len(wanted)} inputs")
       bloom_t0 = time.perf_counter()
@@ -373,34 +370,6 @@ class IsauraReader:
       f"prefetch={WIDE_STREAM_PREFETCH_FILES} dense_batch={WIDE_STREAM_DENSE_BATCH_ROWS}"
     )
     return rows
-
-  def _load_index(self):
-    """Download and parse the JSON index for this model. Returns [] on failure."""
-    local = os.path.join(self.tmpdir, f"{uuid.uuid4().hex}.json")
-    downloaded = False
-    try:
-      try:
-        self.store.download_file(self.bucket, self.index_key, local)
-        downloaded = True
-      except Exception as e:
-        logger.error(
-          f"Exception occurred when downloading the index (bucket={self.bucket}, key={self.index_key}, local={local}): {e}"
-        )
-        return []
-      if not downloaded or not os.path.exists(local):
-        return []
-      try:
-        with open(local, "r", encoding="utf-8") as f:
-          return json.load(f)
-      except Exception as e:
-        logger.error(f"Exception occurred when reading/parsing index JSON (local={local}): {e}")
-        return []
-    finally:
-      try:
-        if os.path.exists(local):
-          os.remove(local)
-      except Exception as e:
-        logger.error(f"Exception occurred when removing temp index file (local={local}): {e}")
 
   def _wide_locations(self, wanted):
     """Allow-set {chunk: set(row_groups)} for `wanted` from index.sqlite, or None → full scan.

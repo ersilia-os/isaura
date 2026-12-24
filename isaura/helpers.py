@@ -13,7 +13,7 @@ from isaura.query import query, query_batched  # noqa: F401
 from isaura.stream import stream_parquet_filtered  # noqa: F401
 from isaura.nns import (  # noqa: F401
   build_index_status, ensure_index_ready, get_apprx,
-  group_inputs, post_apprx, start_build_index,
+  post_apprx, start_build_index,
 )
 from isaura.metadata import (  # noqa: F401
   fetch_schema_from_github, get_engine_status, output_dimension_from_metadata,

@@ -7,13 +7,11 @@ import os
 import pandas as pd
 import pyarrow.parquet as pq
 import uuid
-from botocore.exceptions import ClientError
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from rich.progress import BarColumn, Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
 from isaura.const import (
-  CATALOG_FILE, DEFAULT_BUCKET_NAME as PUB, DEFAULT_PRIVATE_BUCKET_NAME as PRI, INDEX_FILE,
-  INDEX_SQLITE_FILE, MINIO_ENDPOINT_CLOUD,
+  CATALOG_FILE, DEFAULT_BUCKET_NAME as PUB, DEFAULT_PRIVATE_BUCKET_NAME as PRI, INDEX_SQLITE_FILE, MINIO_ENDPOINT_CLOUD,
 )
 from isaura.errors import IsauraError
 from isaura.logging import logger
@@ -23,9 +21,9 @@ from isaura.utils import (
   bind_temp_dirs, chunk_order, get_acc_key, get_base, get_idx_key, is_chunk_key, list_chunks, make_temp,
   release_temp_dirs,
 )
-from isaura.storage import _S3RangeFile, cloud_credentials, MinioStore
+from isaura.storage import _S3RangeFile, cloud_credentials, download_if_exists, MinioStore
 from isaura.index import (
-  BloomIndex, build_location_index, drop_repeated_keys, read_complete_keys, scan_chunk_locations,
+  BloomIndex, build_location_index, complete_index, delete_json_index, drop_repeated_keys, scan_chunk_locations,
   upload_catalog_json,
 )
 from isaura.read import molecule_header
@@ -36,8 +34,8 @@ class IsauraMolRemover:
   """Removes specific molecules from a model's stored data in a bucket.
 
   Downloads each Parquet chunk, filters out the requested rows, and re-uploads
-  the modified chunks. Rebuilds the Bloom filter and indexes from the surviving
-  chunk files, and updates the per-model access.json and catalog.json.
+  the modified chunks. Rebuilds the Bloom filter and index.sqlite from the surviving
+  chunk files, and updates catalog.json.
 
   Args:
       model_id: Ersilia model identifier.
@@ -124,44 +122,19 @@ class IsauraMolRemover:
         with contextlib.suppress(Exception):
           os.remove(f)
 
-  def _has_file(self, name):
-    """Whether {base}/name exists; only a 404 means absent (other errors raise)."""
-    try:
-      self.store.client.head_object(Bucket=self.bucket, Key=f"{self.base_prefix}/{name}")
-      return True
-    except ClientError as e:
-      if e.response.get("Error", {}).get("Code") in ("404", "NoSuchKey", "NotFound"):
-        return False
-      raise
-
-  def _has_index_sqlite(self):
-    """Return True if this model has an index.sqlite in the bucket."""
-    return self._has_file(INDEX_SQLITE_FILE)
-
-  def _delete_index_sqlite(self):
-    """Drop index.sqlite (readers then fall back to a full scan)."""
-    with contextlib.suppress(Exception):
-      self.store.client.delete_object(Bucket=self.bucket, Key=f"{self.base_prefix}/{INDEX_SQLITE_FILE}")
-
-  def _update_access_json(self, to_remove):
-    """Remove deleted molecules from the per-model access.json and re-upload."""
-    acc_key = get_acc_key(self.base_prefix)
+  def _untag(self, removed):
+    """Drop `removed` from a model-level access.json written before WS5.2, if there is one: a stale tag
+    would decide where persist sends the molecule if it is written again. Errors raise."""
+    key = get_acc_key(self.base_prefix)
     local = os.path.join(self.tmpdir, f"access_upd_{uuid.uuid4().hex}.json")
-    try:
-      self.store.download_file(self.bucket, acc_key, local)
-      with open(local, "r", encoding="utf-8") as f:
-        data = json.load(f)
-      if isinstance(data, list):
-        filtered = [d for d in data if (d.get("input") or "").strip() not in to_remove]
-        with open(local, "w", encoding="utf-8") as f:
-          json.dump(filtered, f, indent=2)
-        self.store.upload_file(local, self.bucket, acc_key)
-        logger.debug(f"[remove] access.json: {len(data)}→{len(filtered)}")
-    except Exception as e:
-      logger.debug(f"[remove] access.json update skipped: {e}")
-    finally:
-      with contextlib.suppress(Exception):
-        os.remove(local)
+    if not download_if_exists(self.store, self.bucket, key, local):
+      return
+    with open(local, encoding="utf-8") as f:
+      records = json.load(f)
+    with open(local, "w", encoding="utf-8") as f:
+      json.dump([r for r in records if (r.get("input") or "").strip() not in removed], f)
+    self.store.upload_file(local, self.bucket, key)
+    os.remove(local)
 
   def remove(self, show_progress=True):
     """Remove the specified molecules from the store.
@@ -174,12 +147,9 @@ class IsauraMolRemover:
       raise IsauraError("No valid molecules found in the input file.")
     to_remove = set(to_remove_list)
 
-    # C9: membership from the Bloom filter for every model (wide writers stopped updating index.json).
-    bi = BloomIndex(self.store, self.bucket, self.base_prefix, self.tmpdir, load_index=False)
+    bi = BloomIndex(self.store, self.bucket, self.base_prefix, self.tmpdir)
     if len(bi.sbf) == 0:
       raise IsauraError(f"No index found for {self.model_id}/{self.model_version} in {self.bucket}.")
-    has_json_index = self._has_file(INDEX_FILE)
-    had_index_sqlite = self._has_index_sqlite()
     actually_present = {k for k in to_remove if bi.seen(k)}
     n_not_found = len(to_remove) - len(actually_present)
 
@@ -222,41 +192,38 @@ class IsauraMolRemover:
     finally:
       if progress is not None:
         progress.__exit__(None, None, None)
-    if failed:  # C9: leave the filter, indexes, access.json and catalog untouched; a re-run finishes
+    if failed:  # C9: leave the filter, index, access.json and catalog untouched; a re-run finishes
       raise RuntimeError(
         f"[remove] {len(failed)} of {len(chunk_keys)} chunk(s) could not be rewritten "
         f"(first: {failed[0][0]}: {failed[0][1]}); the Bloom filter and indexes were left unchanged, "
         "so the molecules still count as stored. Re-run remove to finish."
       )
 
+    self._untag(actually_present)  # before the filter forgets them, so a failure here can be re-run
+
     from pybloom_live import ScalableBloomFilter
 
-    # C9: rebuild the filter and indexes from the surviving chunk files, one location per key.
+    # C9: rebuild the filter and index from the surviving chunk files, one location per key.
     sink = scan_chunk_locations(self.store, self.bucket, self.base_prefix, self.tmpdir)
     try:
       sink._drain()
       drop_repeated_keys(sink.conn)
-      remaining_keys = [r[0] for r in sink.conn.execute("SELECT key FROM loc")]
+      remaining_keys = sink.keys()
       entries = len(remaining_keys)
       bi.sbf = ScalableBloomFilter(
         mode=ScalableBloomFilter.SMALL_SET_GROWTH, initial_capacity=max(1000000, entries), error_rate=1e-14
       )
       for k in remaining_keys:
         bi.sbf.add(k)
-      # index.json values are dummy [1, 1] coordinates (narrow keeps the file; nothing reads them).
-      bi.index = dict.fromkeys(remaining_keys, [1, 1]) if has_json_index else None
       del remaining_keys
-      bi._added = 1
-      bi.persist()  # bloom (+ index.json when the model has one)
-      if had_index_sqlite or not has_json_index:
-        if entries > 0:
-          build_location_index(sink, self.store, self.bucket, self.base_prefix, replace=True)
-        else:
-          self._delete_index_sqlite()
+      bi.persist()
+      if entries > 0:
+        build_location_index(sink, self.store, self.bucket, self.base_prefix, replace=True)
+      else:  # nothing left: an old index must not list removed molecules
+        self.store.client.delete_object(Bucket=self.bucket, Key=f"{self.base_prefix}/{INDEX_SQLITE_FILE}")
+        delete_json_index(self.store, self.bucket, self.base_prefix)
     finally:
       sink.close()
-
-    self._update_access_json(actually_present)
 
     remaining_chunks = self._list_chunk_keys()
     upload_catalog_json(
@@ -409,19 +376,22 @@ class IsauraInspect:
     return self._tmpdir
 
   def load_index(self, bucket, model_id, model_version, force=False):
-    """Return a {key: True}-style membership map for a model. Prefers the legacy JSON index;
-    for new-style wide models (no JSON) falls back to keys from index.sqlite. Returns {} in
-    cloud mode unless force (keeps cloud inspects lightweight)."""
+    """Return a {key: True}-style membership map for a model, from index.sqlite, or from index.json
+    for a narrow model not written since WS5.1. Returns {} in cloud mode unless force (keeps cloud
+    inspects lightweight)."""
     base = get_base(model_id, model_version)
     if self.cloud and not force:
       return {}
-    j = self.get_json(bucket, get_idx_key(base), max_bytes=10**18)
-    if j:
-      return j
-    keys, rebuilt = read_complete_keys(self._clients(bucket)[0], bucket, base, self._tmp())
-    if rebuilt is not None:
-      rebuilt.close()
-    return {k: True for k in keys} if keys else {}
+    store = self._clients(bucket)[0]
+    if not any(o["Key"].endswith(f"/{INDEX_SQLITE_FILE}") for o in store.list_keys(bucket, f"{base}/")):
+      return self.get_json(bucket, get_idx_key(base), max_bytes=10**18) or {}
+    sink = complete_index(store, bucket, base, self._tmp())
+    if sink is None:
+      return {}
+    try:
+      return dict.fromkeys(sink.keys(), True)
+    finally:
+      sink.close()
 
   def _indices_union(self, force=False):
     union, owner = ({}, {})
@@ -443,7 +413,7 @@ class IsauraInspect:
         if not todo:
           return found
         d = os.path.join(self._tmp(), f"bloom_{uuid.uuid4().hex}")
-        bi = BloomIndex(store, b, get_base(mid, mv), d, load_index=False)
+        bi = BloomIndex(store, b, get_base(mid, mv), d)
         hits = {v for v in todo if bi.seen(v)}
         found |= hits
         todo -= hits

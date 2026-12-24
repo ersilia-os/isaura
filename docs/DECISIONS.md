@@ -29,16 +29,16 @@ files. See C9 for how incremental writes erode this.
 partial chunk to append rows cost more than writing a new one. Consequence: every write session
 ends with its own partial chunk, so a compaction step is needed (S7).
 
-**K5. Per-molecule access tags in project buckets.** *Decided.* `persist` uses them to route each
-molecule to the public or the private bucket.
+**K5. Per-molecule access tags in project buckets.** *Reversed by WS5.2* (24 December 2026): the
+project's access level decides. Tags written by older versions are still followed.
 
 **K6. The bucket decides access, not the caller.** *Decided* (isaura 2.3.0, commit 8fb331a).
 `IsauraWriter` reads the access level from the bucket's `access.json`; it no longer accepts an
 `access` argument. ersilia still passes `access=` and must be updated (decided December 2026:
 change ersilia, not isaura).
 
-**K7. An exact list of stored molecules besides the Bloom filter.** *Decided.* `index.json` (narrow)
-or `index.sqlite` (wide). The Bloom filter cannot list or delete keys; remove, push merge, count and
+**K7. An exact list of stored molecules besides the Bloom filter.** *Decided.* `index.sqlite`
+for every model (WS5.1; narrow models had `index.json`). The Bloom filter cannot list or delete keys; remove, push merge, count and
 inspect need the exact list.
 
 **K8. `index.sqlite` lists every stored molecule.** *Done* (bee178f, December 2026). Until then each write
@@ -537,6 +537,48 @@ all of them was typed null, and later text failed the read. The type now comes f
 It affected ordered streamed reads: models with 100 columns or more at any size, others from 200,000
 inputs. Tests `test_ws4_reorder_first_piece_with_blank_text_column` and
 `test_streamed_read_when_the_first_chunk_has_only_blank_text` (both fail on the old code).
+
+### Workstream 5 (metadata), agreed 24 December 2026
+
+**WS5.1. One index for every model.** *Done.* Models under 100 columns now write `index.sqlite` (molecule,
+chunk, row group), like the others, instead of `index.json` (molecule, placeholder `[1, 1]`). An older
+model keeps working as it is; its next write, or a push or remove, indexes its chunks once (this
+downloads them) and deletes `index.json`. `push` now merges the remote index with the local one instead
+of overwriting it, and drops the old locations of any remote chunk it replaces.
+Not done: using the index to speed up reads of these models (plan item 4.6). With 5 columns and 1.35 M
+molecules the index is 85 MB (after WS5.3) and all the data 28.5 MB, so a read would download more, not less.
+
+**WS5.2. No access tag per molecule.** *Done.* Isaura no longer writes the model-level `access.json`.
+Before 2.3.0 each write chose its access level, so one project could mix both; since then the level
+belongs to the project and every tag was a copy of it. `persist` now uses the project's level for every
+stored molecule. If an older model-level file exists, its tags win and molecules it does not list use
+the project's level; a file that cannot be read, or a tag other than public/private, stops `persist`
+(P3). `remove` still takes molecules out of an older file, and now fails if it cannot, so a stale tag
+never decides where a rewritten molecule goes. The project-level `access.json` is unchanged.
+
+**WS5.3. `index.sqlite` stores each molecule name once.** *Done.* It held a table in write order plus a
+unique index repeating every name. The table is now sorted by name (`WITHOUT ROWID`), so it is its own
+index: 165 → 85 MB for 1,355,109 molecules. The queries and the format marker are unchanged; isaura
+2.4.4 reads it and uses its locations (checked). A model's next write converts an older index.
+
+Measured on 1,355,109 real molecules with synthetic values, old and new code side by side on local
+MinIO servers (one run; bytes are exact, times are indicative):
+
+| Case | 5 columns: before → WS5.1–2 → WS5.3 | 120 columns: before → WS5.1–2 → WS5.3 |
+|---|---|---|
+| Small write (1,000 molecules), moved each way | 210 → 190 → 110 MB | 300 → 190 → 110 MB |
+| First read of 1,000 molecules, downloaded | 25 → 25 → 25 MB (without DuckDB's own reads) | 771 → 771 → 691 MB |
+
+| Time (each arrow is one side-by-side run) | 5 columns | 120 columns |
+|---|---|---|
+| Small write, WS5.1–2 | 13.8–20.8 → 9.2–9.7 s | 11.7–21.7 → 9.0–11.3 s |
+| Small write, WS5.3 | 7.6–9.4 → 6.0–8.7 s | 6.8–10.2 → 6.1–7.7 s |
+| Full write, WS5.1–2 | 34.6 → 26.1 s | 72.4 → 63.4 s |
+| Full write, WS5.3 | 28.6 → 28.6 s | 58.9 → 64.5 s |
+
+**Mixed versions.** isaura 2.4.x can read models written by this version. It should not write to them:
+it would record a wrong molecule count for narrow models and cannot `persist` a project without the
+model-level file. Everyone who writes to a shared store should upgrade together.
 
 ---
 

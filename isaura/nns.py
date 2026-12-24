@@ -1,5 +1,4 @@
 import time
-from collections import defaultdict
 
 import requests
 
@@ -207,33 +206,3 @@ def get_apprx(inputs, collection, fallback_search=None):
     if callable(fallback_search):
       return fallback_search(inputs, collection)
     return []
-
-
-def group_inputs(wanted, index, bloom=None, force=False):
-  """Group wanted molecule inputs by their (row, chunk) coordinates from the JSON index.
-
-  DEPRECATED: part of the nearest-neighbour (NNS) approximate-read path, which
-  is no longer wired into the CLI. Kept for reference only. The SMILES-based
-  coordinate fallback (MW/LogP via tranche_coordinates) was removed.
-
-  Args:
-      wanted: List of molecule SMILES strings to group.
-      index: JSON index dict mapping SMILES to (row, chunk) tuples.
-      bloom: Optional BloomIndex used to detect missing inputs.
-      force: Unused; retained for signature compatibility.
-
-  Returns:
-      Dict mapping (row, chunk) tuples to sets of SMILES strings, or None on error.
-  """
-  miss = [s for s in wanted if not bloom.seen(s)] if bloom else []
-  if miss:
-    raise IsauraError(f"inputs not indexed: {miss[:5]} total_missing={len(miss)}")
-  try:
-    g = defaultdict(set)
-    for s in wanted:
-      r, c = index[s]
-      g[int(r), int(c)].add(s)
-    return g
-  except Exception:
-    logger.exception("grouping inputs by index location failed")
-    return None

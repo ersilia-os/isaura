@@ -452,20 +452,20 @@ def test_wide_push_merge_unions_bloom_from_sqlite(tmp_path, monkeypatch):
   entries, _ = IsauraPush._merge_bloom_index(push, store, "bucket", store, "cloud", tmpd)
   assert entries == 200
   assert not os.path.exists(os.path.join(str(tmp_path), "cloud", base, "index.json"))  # stays JSON-free
-  cloud_bi = BloomIndex(store, "cloud", base, str(tmp_path / "cloud_reload"), load_index=False)
+  cloud_bi = BloomIndex(store, "cloud", base, str(tmp_path / "cloud_reload"))
   assert all(cloud_bi.seen(f"s{i}") for i in range(200))  # every pushed key now in cloud bloom
 
 
-def test_inspect_load_index_falls_back_to_sqlite(tmp_path, monkeypatch):
-  # Inspect (4e): a wide model with no index.json must enumerate its keys via index.sqlite.
+def test_inspect_load_index_prefers_sqlite(tmp_path, monkeypatch):
+  # WS5.1: index.sqlite is the index; index.json only counts for a model without one.
   from isaura.admin import IsauraInspect
   store, base = _build_wide_store_with_index(tmp_path, monkeypatch, n=150)
   insp = IsauraInspect(cloud=False)
   insp._clients = lambda b: (store,)
-  insp.get_json = lambda *a, **k: None  # simulate absent JSON index
+  insp.get_json = lambda *a, **k: {"X": [1, 1]}  # a stale index.json
   out = insp.load_index("bucket", "model", "v1")
   assert set(out.keys()) == {f"s{i}" for i in range(150)}
-  insp.get_json = lambda *a, **k: {"X": [1, 1]}  # JSON present -> use it, don't touch sqlite
+  os.remove(os.path.join(str(tmp_path), "bucket", base, "index.sqlite"))
   assert insp.load_index("bucket", "model", "v1") == {"X": [1, 1]}
   insp_cloud = IsauraInspect(cloud=True)  # cloud + non-force -> lightweight empty
   assert insp_cloud.load_index("bucket", "model", "v1") == {}
@@ -498,7 +498,7 @@ def test_push_and_inspect_see_every_key_when_index_is_partial(tmp_path, monkeypa
   os.makedirs(tmpd, exist_ok=True)
   entries, _ = IsauraPush._merge_bloom_index(push, store, "bucket", store, "cloud", tmpd)
   assert entries == 250
-  cloud_bi = BloomIndex(store, "cloud", base, str(tmp_path / "cloud_reload"), load_index=False)
+  cloud_bi = BloomIndex(store, "cloud", base, str(tmp_path / "cloud_reload"))
   assert all(cloud_bi.seen(k) for k in every)
   conn = sqlite3.connect(os.path.join(str(tmp_path), "cloud", base, "index.sqlite"))
   assert {r[0] for r in conn.execute("SELECT key FROM loc")} == every  # complete index on the cloud
@@ -510,7 +510,7 @@ def test_push_and_inspect_see_every_key_when_index_is_partial(tmp_path, monkeypa
   assert set(insp.load_index("bucket", "model", "v1")) == every
 
 
-def test_reader_read_batched_to_csv_skips_index_load(monkeypatch, tmp_path):
+def test_reader_read_batched_to_csv(monkeypatch, tmp_path):
   class FakeStore:
     def __init__(self, *args, **kwargs):
       pass
@@ -553,7 +553,6 @@ def test_reader_read_batched_to_csv_skips_index_load(monkeypatch, tmp_path):
   reader = IsauraReader(
     model_id="m", model_version="v1", bucket="bucket", input_csv="unused.csv", approximate=False
   )
-  reader._load_index = lambda: (_ for _ in ()).throw(AssertionError("index should not load"))
 
   out = tmp_path / "out.csv"
   df = pd.DataFrame([{"input": "a"}, {"input": "b"}])
@@ -1548,7 +1547,7 @@ class _ErrorStore(LocalStore):
 def test_p6_bloom_index_missing_files_start_empty(tmp_path):
   from isaura.index import BloomIndex
   bi = BloomIndex(LocalStore(str(tmp_path / "s3")), "bucket", "m/v1/tranches", str(tmp_path / "tmp"))
-  assert len(bi.sbf) == 0 and bi.index == {}
+  assert len(bi.sbf) == 0
 
 
 def test_p6_bloom_index_raises_on_server_error(tmp_path):
@@ -1558,12 +1557,11 @@ def test_p6_bloom_index_raises_on_server_error(tmp_path):
     BloomIndex(_ErrorStore(str(tmp_path)), "bucket", "m/v1/tranches", str(tmp_path / "tmp"))
 
 
-@pytest.mark.parametrize("name", ["bloom.pkl", "index.json"])
-def test_p6_bloom_index_raises_on_corrupt_file(tmp_path, name):
+def test_p6_bloom_index_raises_on_corrupt_file(tmp_path):
   from isaura.index import BloomIndex
-  path = tmp_path / "s3" / "bucket" / "m" / "v1" / "tranches" / name
+  path = tmp_path / "s3" / "bucket" / "m" / "v1" / "tranches" / "bloom.pkl"
   path.parent.mkdir(parents=True)
-  path.write_bytes(b"\x00 not a pickle or json")
+  path.write_bytes(b"\x00 not a pickle")
   with pytest.raises(Exception):
     BloomIndex(LocalStore(str(tmp_path / "s3")), "bucket", "m/v1/tranches", str(tmp_path / "tmp"))
 
@@ -1750,38 +1748,6 @@ def test_s3_flushing_pieces_writes_the_same_file_as_one_frame(tmp_path, ncols):
   assert outs[0][0] == outs[1][0]
   pd.testing.assert_frame_equal(outs[0][1].reset_index(drop=True), outs[1][1].reset_index(drop=True))
   assert list(outs[1][1]["input"]) == list(df["input"])
-
-
-def _old_merge(old, records):
-  """access.json as the pre-WS3.3 merge wrote it: one dict per molecule, newest tag wins."""
-  import json
-  new = {r["input"]: r for r in records}
-  return json.dumps([r for r in old if r.get("input") and r["input"] not in new] + list(new.values()))
-
-
-@pytest.mark.parametrize("n_old,new_inputs", [
-  (0, []),
-  (0, ["a", "b", "a"]),  # repeats keep first-seen order
-  (120_001, ["s7", "z", "s7"]),  # replaces an old tag; pieces straddle old and new records
-  (49_999, [f"n{i}" for i in range(60_000)]),
-  (100_000, [f"s{i}" for i in range(99_990, 100_010)]),
-])
-def test_ws3_access_file_matches_the_dict_merge(tmp_path, n_old, new_inputs):
-  """Names plus one access value write the same access.json, byte for byte, as one dict per molecule."""
-  import json
-  from isaura.write import merge_access_records
-  store, key = LocalStore(str(tmp_path / "s")), "m/v1/tranches/access.json"
-  work = tmp_path / "w"
-  work.mkdir()
-  old = [{"input": f"s{i}", "access": "public"} for i in range(n_old)]
-  if n_old:
-    path = store._path("b", key)
-    os.makedirs(os.path.dirname(path))
-    with open(path, "w") as f:
-      json.dump(old, f)
-  merge_access_records(store, "b", "m/v1/tranches", str(work), new_inputs, "private")
-  expected = _old_merge(old, [{"input": m, "access": "private"} for m in new_inputs])
-  assert open(store._path("b", key)).read() == expected
 
 
 def _old_or_error(fn):

@@ -40,8 +40,8 @@ These look like oddities in the code but are deliberate:
 - **Strict types** from the model's `run_columns.csv`: float → float32, integer → int32; a bad value fails the write instead of becoming empty.
 - **Reads return rows in the user's input order**, with a blank row for each molecule not in the store, and repeated inputs repeated.
 - **Few, large chunk files** per model (fast listing and scans).
-- **Per-molecule access tags in project buckets**, so `persist` can route molecules to public or private.
-- **An exact list of stored molecules** (today `index.json` for narrow models, `index.sqlite` for wide). The Bloom filter cannot list or delete keys; remove, push-merge, count and inspect need the exact list.
+- **Private molecules never reach the public bucket.** The project's access level decides where `persist` sends them (this replaced per-molecule tags, 24 December 2026; DECISIONS WS5.2).
+- **An exact list of stored molecules** (`index.sqlite`). The Bloom filter cannot list or delete keys; remove, push-merge, count and inspect need the exact list.
 
 ## Background: why the data is converted so many times
 
@@ -146,6 +146,8 @@ Small format changes. Readers support old and new for at least one minor version
 1. **One index for all models.** Narrow models move from `index.json` (molecule → placeholder `(1, 1)`, [manage.py:378](isaura/manage.py#L378)) to the `index.sqlite` wide models already use: exact molecule list plus real chunk/row-group locations. One code path instead of two.
 2. **`access.json` only where needed.** Today a pretty-printed JSON list with one entry per molecule, rewritten on every write ([metadata.py:135](isaura/metadata.py#L135)). In `isaura-public` / `isaura-private` the bucket is the access level, so drop it there; in project buckets store it as Parquet.
 3. **Optional, later:** replace `bloom.pkl` (Python pickle, [base.py:408](isaura/base.py#L408)) with a non-pickle format. Loading a pickle can run code, which matters if access to the store widens.
+
+**Status:** items 1 and 2 done (24 December 2026); decisions and numbers in [`docs/DECISIONS.md`](docs/DECISIONS.md) section 7 (WS5.1–WS5.3). The index also stores each molecule name once now (165 → 85 MB). Item 2 went further than proposed: the per-model `access.json` is no longer written anywhere, because every tag was a copy of the project's level. There is no `reindex` command: a model is upgraded by its next write, push or remove. Read-path item 4.6 is not worth doing: for a narrow model the index is larger than the data. The full `ws5` benchmark has not been run. Item 3 is still optional, later.
 
 ### 6. Documentation and release
 
