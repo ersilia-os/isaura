@@ -1886,13 +1886,20 @@ def test_ws4_reorder_arrow_pieces_match_pandas_pieces(monkeypatch, buffer_mb):
     pd.testing.assert_frame_equal(x, y, check_exact=True)
 
 
-@pytest.mark.xfail(strict=True, reason="pre-existing: the bucket schema comes from the first piece's found rows; "
-                   "an all-blank text column there is typed null and later text fails the read")
-def test_ws4_reorder_first_piece_with_blank_text_column(monkeypatch):
+@pytest.mark.parametrize("buffer_mb", [256, 0])  # buckets kept in memory, or spilled after every piece
+def test_ws4_reorder_first_piece_with_blank_text_column(monkeypatch, buffer_mb):
+  """A text column blank in the first piece keeps its stored type, so later text can be read."""
   reader = _make_wide_reader(monkeypatch)
-  pieces = [pd.DataFrame({"input": ["a"], "d": [None]}), pd.DataFrame({"input": ["b"], "d": ["text"]})]
-  out = pd.concat(list(reader._reorder_external(["a", "b"], "input", iter(pieces), batch_size=10)))
-  assert list(out["d"]) == [None, "text"]
+  monkeypatch.setattr("isaura.read.WIDE_REORDER_BUFFER_MB", buffer_mb)
+  schema = pa.schema([("input", pa.string()), ("d", pa.string()), ("blank", pa.string())])
+  pieces = [
+    pa.table({"input": ["a"], "d": [None], "blank": [None]}, schema=schema),
+    pa.table({"input": ["b"], "d": ["text"], "blank": [None]}, schema=schema),
+  ]
+  out = pd.concat(list(reader._reorder_external(["b", "miss", "a"], "input", iter(pieces), batch_size=10)))
+  assert list(out["input"]) == ["b", "miss", "a"]
+  assert out["d"].iloc[0] == "text" and out["d"].iloc[1:].isna().all()
+  assert out["blank"].isna().all()
 
 
 # --- WS4.4: CSV batches are formatted on threads and written in order --------------------------------

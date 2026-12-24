@@ -531,11 +531,12 @@ so range requests would save about 11% of a small read's download. A small read 
 only if the file layout changes (much smaller row groups, or a different grouping); that is a
 format decision, to weigh with workstream 5 and the AWS migration.
 
-**Found: an ordered large read can fail on a blank text column** (pre-existing). The bucket schema
-comes from the first piece's found rows; if a text column is blank in all of them it is typed
-null, and a later piece with text in that column fails the read. Strict xfail
-`test_ws4_reorder_first_piece_with_blank_text_column`; fix proposed separately (take the schema
-from the stored files).
+**WS4.6. An ordered read could fail on a blank text column.** *Done* (bug from before workstream 4).
+Column types came from the first piece's found rows after a pandas conversion; a text column blank in
+all of them was typed null, and later text failed the read. The type now comes from the stored file.
+It affected ordered streamed reads: models with 100 columns or more at any size, others from 200,000
+inputs. Tests `test_ws4_reorder_first_piece_with_blank_text_column` and
+`test_streamed_read_when_the_first_chunk_has_only_blank_text` (both fail on the old code).
 
 ---
 

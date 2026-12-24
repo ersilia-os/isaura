@@ -167,6 +167,17 @@ def test_c4_unstored_molecules_read_as_blank_rows_with_one_warning(project, monk
   assert_blank_rows(out, rows, ["NOT_STORED", "ALSO_MISSING"], {"NOT_STORED", "ALSO_MISSING"})
 
 
+def test_streamed_read_when_the_first_chunk_has_only_blank_text(project, monkeypatch):
+  """A text column blank in every row of the first chunk, with text in the second, reads back whole."""
+  b, v = project["bucket"], project["version"]
+  write(NARROW, v, b, narrow_rows(range(5)).assign(label=None))
+  write(NARROW, v, b, narrow_rows(range(6, 10)))
+  force_stream(monkeypatch, True)
+  out = read(NARROW, v, b, [mol(8), mol(1), mol(6)])
+  assert list(out["input"]) == [mol(8), mol(1), mol(6)]
+  assert out["label"].iloc[0] == "L0" and pd.isna(out["label"].iloc[1]) and out["label"].iloc[2] == "L2"
+
+
 @pytest.mark.parametrize("model,rows,stream", READ_MODES)
 def test_c3_molecule_in_bloom_without_row_is_padded_and_reported(project, monkeypatch, model, rows, stream):
   b, v, store = project["bucket"], project["version"], project["store"]

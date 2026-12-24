@@ -563,6 +563,9 @@ class IsauraReader:
         if locked_schema is None:
           first = as_pandas()
           locked_schema = pa.Table.from_pandas(first, preserve_index=False).schema
+          for i, f in enumerate(locked_schema):  # pandas types an all-blank text column as null: keep the stored type
+            if pa.types.is_null(f.type) and f.name in tbl.column_names:
+              locked_schema = locked_schema.set(i, f.with_type(tbl.schema.field(f.name).type))
           row_bytes = max(1, int(first.memory_usage(deep=True).sum()) // len(first))
           per_group = max(1, int(WIDE_REORDER_GROUP_MB * 1024 * 1024 // (span * row_bytes)))
           del first
